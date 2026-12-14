@@ -1,0 +1,25 @@
+{
+  "name": "dsh-flow",
+  "displayName": "dsh-flow",
+  "version": "1.5.0",
+  "description": "A DeepSeek Harness plugin for automatic file prefetching, parallel reads, content deduplication, and task progress tracking.",
+  "type": "module",
+  "exports": "./index.js",
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "scripts": {
+    "test": "node --test flow.test.js"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/3209290369/dsh-flow.git"
+  },
+  "files": [
+    "index.js",
+    "workflow.js",
+    "cordis.patch.yml"
+  ]
+}

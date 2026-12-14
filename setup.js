@@ -1,0 +1,38 @@
+import fs from 'node:fs'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
+import { createRequire } from 'node:module'
+const name = 'dsh-flow'
+
+const root = join(homedir(), '.dsh', 'profiles', 'desktop')
+const manifest = join(root, 'package.json')
+const before = fs.readFileSync(manifest, 'utf8')
+const config = JSON.parse(before)
+const bundles = config.dsh.profile.bundles
+const vendor = join(root, 'vendor', name)
+const link = join(root, 'node_modules', name)
+const source = `file:./vendor/${name}`
+if (config.dependencies[name] && config.dependencies[name] !== source) throw Error('已有其他来源的同名插件')
+if (process.argv[2] === 'disable') {
+  config.dsh.profile.bundles = bundles.filter(x => x !== name)
+} else {
+  fs.mkdirSync(vendor, { recursive: true })
+  for (const file of ['workflow.js', 'index.js', 'cordis.patch.yml', 'package.json']) {
+    fs.copyFileSync(new URL(file, import.meta.url), join(vendor, file))
+  }
+  if (!fs.existsSync(link)) fs.symlinkSync(vendor, link, 'junction')
+  if (fs.realpathSync(createRequire(manifest).resolve(name)) !== fs.realpathSync(join(vendor, 'index.js'))) {
+    throw Error('插件解析路径不一致')
+  }
+  config.dependencies[name] = source
+  if (!bundles.includes(name)) bundles.push(name)
+}
+const after = JSON.stringify(config, null, 2) + '\n'
+if (after !== before) {
+  const temp = `${manifest}.${name}-${Date.now()}`
+  fs.writeFileSync(temp + '.bak', before, { flag: 'wx' })
+  fs.writeFileSync(temp, after, { flag: 'wx' })
+  if (fs.readFileSync(manifest, 'utf8') !== before) throw Error('配置正在变更，请重试')
+  fs.renameSync(temp, manifest)
+}
+console.log(name, config.dsh.profile.bundles.includes(name) ? 'enabled' : 'disabled')
