@@ -17,7 +17,7 @@ if (process.argv[2] === 'disable') {
   config.dsh.profile.bundles = bundles.filter(x => x !== name)
 } else {
   fs.mkdirSync(vendor, { recursive: true })
-  for (const file of ['workflow.js', 'index.js', 'cordis.patch.yml', 'package.json']) {
+  for (const file of ['tracker.js', 'workflow.js', 'index.js', 'cordis.patch.yml', 'package.json']) {
     fs.copyFileSync(new URL(file, import.meta.url), join(vendor, file))
   }
   if (!fs.existsSync(link)) fs.symlinkSync(vendor, link, 'junction')

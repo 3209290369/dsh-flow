@@ -1,6 +1,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { apply } from './index.js'
+import { tracker } from './tracker.js'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { apply, install } from './index.js'
 import { batch, progress, compact, prefetch, requestedFiles } from './workflow.js'
 import { mkdtemp, rmdir } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -120,10 +122,12 @@ test('进度在磁盘保存，按会话隔离且可清除',async()=>{
 })
 
 function harness() {
-  let hook
-  apply({ tools: { register() {} }, systemPrompt: { section() {} }, on(event, fn) { hook = fn } })
+  const hooks={}
+  const dir=mkdtempSync(join(tmpdir(),'flow-test-'))
+  test.after(()=>rmSync(dir,{recursive:true,force:true}))
+  install({ tools: { register() {} }, systemPrompt: { section() {} }, on(event, fn) { hooks[event] = fn } },tracker(dir))
   return (name, id = 'a', isError = false, text = 'ok', decision = {kind:'accept'}) =>
-    hook({name, agent:{session:{header:{id}}}, arguments:{file_path:'a.txt'}},
+    hooks['tools/post-execute']({name, agent:{session:{header:{id}}}, arguments:{file_path:'a.txt'}},
       {content:[{type:'text',text}], isError}, async () => decision)
 }
 test('重复错误按会话隔离，保留原始输出', async () => {

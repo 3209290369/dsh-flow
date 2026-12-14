@@ -1,10 +1,9 @@
 # dsh-flow
 
-dsh-flow is a workflow plugin for DeepSeek Harness (DSH) that reduces redundant operations and helps tasks resume across sessions.
+dsh-flow helps DeepSeek Harness read files and track work within a session.
 
-- Prefetches relevant files and adds their contents to the current model request.
-- Reads files in parallel and deduplicates identical content.
-- Detects repeated operations and retries transient batch read errors.
-- Saves task progress locally and restores it when the same session resumes.
-- Monitors tool activity and reminds the agent to verify changes.
-- Activates automatically without additional commands.
+- Prefetches files when the request identifies them clearly.
+- Reads files in parallel, skips duplicate paths in a batch, and retries temporary read errors.
+- Tracks tool calls, failures, repeated operations, and edits locally.
+- Restores a progress summary when a session resumes and adds a summary after context compression.
+- Groups verification reminders across edits and recognizes common test commands.
