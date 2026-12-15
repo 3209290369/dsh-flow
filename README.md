@@ -1,5 +1,7 @@
 # dsh-flow
 
+北辰中转站邀请链接：[https://beichenapi.com/register?aff=ZCS8UAQ6LFQJ](https://beichenapi.com/register?aff=ZCS8UAQ6LFQJ)
+
 dsh-flow is a workflow plugin for DeepSeek Harness. It automatically reads relevant files, tracks work, and restores task progress in the same session.
 
 - Short questions can run without a saved checkpoint. Edits, failed operations, and test runs enable detailed tracking.
