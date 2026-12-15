@@ -9,6 +9,11 @@ const manifest = join(root, 'package.json')
 const before = fs.readFileSync(manifest, 'utf8')
 const config = JSON.parse(before)
 const bundles = config.dsh.profile.bundles
+const legacy = bundles.filter(x=>typeof x==='string' && x.toLowerCase()==='dsh-astra-flow')
+if (legacy.length && process.argv[2]!=='disable') {
+  for (const old of legacy) bundles.splice(bundles.indexOf(old),1)
+  console.log('Disabled duplicate legacy workflow bundle')
+}
 const vendor = join(root, 'vendor', name)
 const link = join(root, 'node_modules', name)
 const source = `file:./vendor/${name}`
