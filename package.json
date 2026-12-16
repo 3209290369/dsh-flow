@@ -1,7 +1,7 @@
 {
   "name": "dsh-flow",
   "displayName": "dsh-flow",
-  "version": "3.3.6",
+  "version": "3.3.7",
   "description": "A DeepSeek Harness plugin for automatic file prefetching, parallel reads, content deduplication, and task progress tracking.",
   "type": "module",
   "exports": "./index.js",
@@ -47,6 +47,7 @@
     "eval/plan-cases.json",
     "eval/dsh-log-to-case.mjs",
     "eval/recorded-deepseek-v4.1-flash.jsonl",
+    "verification-3.3.7.md",
     "verification-3.3.6.md",
     "verification-3.0.0.md",
     "verification-2.9.0.md",
