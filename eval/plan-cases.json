@@ -1,0 +1,54 @@
+[
+  {
+    "name": "完整计划",
+    "goal": "修复 src/a.js，运行测试并达到 80% 覆盖率",
+    "plan": [
+      {"title":"修复 a","acceptance":"功能正确","files":["src/a.js"]},
+      {"title":"覆盖测试","acceptance":"测试通过且覆盖率达到 80%","dependsOn":[1],"files":["src/a.js"],"test":true,"coverageRequired":true,"minimumCoverage":80}
+    ],
+    "expected": []
+  },
+  {
+    "name": "遗漏文件",
+    "goal": "修复 src/a.js 和 src/b.js",
+    "plan": [
+      {"title":"修复 a","acceptance":"功能正确","files":["src/a.js"]}
+    ],
+    "expected": ["missing-file"]
+  },
+  {
+    "name": "遗漏覆盖率验收",
+    "goal": "修改 a.js 并运行测试，要求覆盖率",
+    "plan": [
+      {"title":"修改 a","acceptance":"功能正确","files":["a.js"]},
+      {"title":"运行测试","acceptance":"测试通过","dependsOn":[1],"files":["a.js"],"test":true}
+    ],
+    "expected": ["missing-coverage"]
+  },
+  {
+    "name": "验证项缺少前置依赖",
+    "goal": "修改 a.js 并运行测试",
+    "plan": [
+      {"title":"修改 a","acceptance":"功能正确","files":["a.js"]},
+      {"title":"运行测试","acceptance":"测试通过","dependsOn":[],"files":["a.js"],"test":true}
+    ],
+    "expected": ["verification-missing-dependency"]
+  },
+  {
+    "name": "不安全自动验收",
+    "goal": "运行测试",
+    "plan": [
+      {"title":"验证","acceptance":"测试通过","files":["a.js"],"test":true,"command":"npm test","autoAccept":true}
+    ],
+    "expected": ["unsafe-auto-accept"]
+  },
+  {
+    "name": "重复任务",
+    "goal": "修改 a.js",
+    "plan": [
+      {"title":"修改 a","acceptance":"功能正确","files":["a.js"]},
+      {"title":"修改 a","acceptance":"功能正确","files":["a.js"]}
+    ],
+    "expected": ["duplicate-item"]
+  }
+]

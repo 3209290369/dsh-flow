@@ -1,0 +1,74 @@
+import {createHash,randomUUID} from 'node:crypto'
+import {readFile,writeFile,rename,rm,mkdir} from 'node:fs/promises'
+import {join} from 'node:path'
+import {memory,projectCounts} from './engine.js'
+import {locked} from './tracker.js'
+
+const digest=s=>createHash('sha256').update(s).digest('hex')
+const valid=([k,n])=>/^[a-f0-9]{64}$/.test(k)&&Number.isSafeInteger(n)&&n>0&&n<=100
+async function load(file){
+  try{
+    const d=JSON.parse(await readFile(file,'utf8'))
+    return {pairs:new Map(Object.entries(d.pairs??{}).filter(valid).slice(-256)),
+      cost:Number.isFinite(d.cost)?Math.min(10000,Math.max(0,d.cost)):0,
+      latency:Number.isFinite(d.latency)?Math.min(60000,Math.max(0,d.latency)):0,
+      policyConcurrency:Number.isSafeInteger(d.policyConcurrency)?Math.min(4,Math.max(1,d.policyConcurrency)):undefined}
+  }catch{return {pairs:new Map(),cost:0,latency:0}}
+}
+export async function learn(agent,dir){
+  const s=memory(agent),cwd=agent?.session?.header?.cwd
+  if(!cwd||!dir||s.file)return
+  s.file=join(dir,'projects',digest(cwd)+'.json')
+  const saved=await load(s.file)
+  s.cost=saved.cost
+  s.latency=saved.latency||s.latency
+  s.policyConcurrency=saved.policyConcurrency??s.policyConcurrency
+  const counts=projectCounts(agent)
+  for(const [k,v] of saved.pairs)counts.set(k,Math.max(v,counts.get(k)||0))
+}
+export async function persist(agent){
+  const s=memory(agent)
+  if(!s.file||(!s.pendingPairs?.size&&!s.samples&&s.policyConcurrency===undefined))return
+  const pending=s.pendingPairs??new Map(),cost=s.cost
+  s.pendingPairs=new Map();s.samples=0
+  await mkdir(join(s.file,'..'),{recursive:true})
+  await locked(s.file,async()=>{
+    const saved=await load(s.file)
+    for(const [k,v] of pending){
+      saved.pairs.set(k,Math.min(100,(saved.pairs.get(k)||0)+v))
+      if(saved.pairs.size>256)saved.pairs.delete(saved.pairs.keys().next().value)
+    }
+    const tmp=s.file+'.'+randomUUID()
+    try{
+      const policy={cost:cost??saved.cost,latency:Number.isFinite(s.latency)?s.latency:saved.latency,
+        policyConcurrency:s.policyConcurrency??saved.policyConcurrency}
+      await writeFile(tmp,JSON.stringify({pairs:Object.fromEntries(saved.pairs),...policy}),{flag:'wx',mode:0o600})
+      await rename(tmp,s.file)
+    }finally{await rm(tmp,{force:true})}
+  })
+}
+
+// Limit shared work per agent. A newly available slot always takes the highest priority pending job.
+const queues=new WeakMap()
+export function schedule(agent,limit,priority,signal,run){
+  if(!agent)return run()
+  const q=queues.get(agent)??{active:0,waiting:[]}
+  queues.set(agent,q)
+  const job={...Promise.withResolvers(),run,signal,priority,limit,queuedAt:Date.now(),sequence:q.waiting.length?Math.max(...q.waiting.map(x=>x.sequence))+1:0}
+  const cancel=()=>{const i=q.waiting.indexOf(job);if(i>=0){q.waiting.splice(i,1);job.reject(signal.reason)}}
+  job.cancel=cancel
+  const effective=x=>x.priority-Math.min(2,Math.floor((Date.now()-x.queuedAt)/500))
+  function drain(){
+    q.waiting.sort((a,b)=>effective(a)-effective(b)||a.sequence-b.sequence)
+    while(q.waiting.length && q.active<q.waiting[0].limit){
+      const next=q.waiting.shift();q.active++
+      next.signal?.removeEventListener('abort',next.cancel)
+      Promise.resolve().then(()=>{next.signal?.throwIfAborted();return next.run()})
+        .then(next.resolve,next.reject).finally(()=>{q.active--;drain()})
+    }
+  }
+  q.waiting.push(job)
+  if(signal?.aborted)cancel();else signal?.addEventListener('abort',cancel,{once:true})
+  drain();return job.promise
+}
+

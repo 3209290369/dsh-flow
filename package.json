@@ -1,7 +1,7 @@
 {
   "name": "dsh-flow",
   "displayName": "dsh-flow",
-  "version": "2.1.0",
+  "version": "3.3.6",
   "description": "A DeepSeek Harness plugin for automatic file prefetching, parallel reads, content deduplication, and task progress tracking.",
   "type": "module",
   "exports": "./index.js",
@@ -11,7 +11,14 @@
     }
   },
   "scripts": {
-    "test": "node --test flow.test.js"
+    "test": "node --test flow.test.js",
+    "eval:plan": "node plan-eval.mjs",
+    "eval:recorded": "node plan-eval.mjs --recorded eval/recorded-deepseek-v4.1-flash.jsonl",
+    "bench": "node bench.cjs",
+    "patch:host": "node host-patch/reapply-host-patch.mjs"
+  },
+  "optionalDependencies": {
+    "@electron/asar": "^4.3.4"
   },
   "repository": {
     "type": "git",
@@ -21,6 +28,34 @@
     "index.js",
     "workflow.js",
     "tracker.js",
-    "cordis.patch.yml"
+    "engine.js",
+    "adaptive.js",
+    "analyzers.js",
+    "runners.js",
+    "stream-adapter.js",
+    "coverage.js",
+    "commands.js",
+    "dependencies.js",
+    "review.js",
+    "cordis.patch.yml",
+    "flow.test.js",
+    "bench.cjs",
+    "bench.ps1",
+    "host-patch/dsh-agent-loop-index.js",
+    "host-patch/reapply-host-patch.mjs",
+    "plan-eval.mjs",
+    "eval/plan-cases.json",
+    "eval/dsh-log-to-case.mjs",
+    "eval/recorded-deepseek-v4.1-flash.jsonl",
+    "verification-3.3.6.md",
+    "verification-3.0.0.md",
+    "verification-2.9.0.md",
+    "verification-2.8.0.md",
+    "verification-2.7.0.md",
+    "verification-2.6.0.md",
+    "verification-2.5.0.md",
+    "verification-2.4.0.md",
+    "setup.js"
   ]
 }
+
