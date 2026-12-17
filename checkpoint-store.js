@@ -1,0 +1,153 @@
+import { createHash, randomUUID } from 'node:crypto'
+import { setTimeout as delay } from 'node:timers/promises'
+import { mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
+import { validTestCommand } from './commands.js'
+import { isBlockedPath } from './sensitive.js'
+import { taskBriefLimit, taskConstraintLimit, sanitizeBriefText } from './task-brief.js'
+
+export const digest = text => createHash('sha256').update(text).digest('hex')
+export const initial = () => ({ calls:0, failures:0, repeats:0, retries:0, reads:0, groupedReads:0,
+  readGroups:0, edits:0, reminders:0, checks:0, failedChecks:0, compressions:0,
+  prefetchTurns:0,prefetchFiles:0,prefetchRereads:0,prefetchUnobserved:0,modelSteps:0,modelTokens:0,reviewRuns:0,autoTests:0,
+  prefetched:0,predictions:0,predictionRereads:0,merged:0,stalls:0,
+  charsRemoved:0, batchRetries:0, skippedReads:0, batches:0, batchFailures:0, pending:0,
+  tokensRemoved:0, batchTokensRemoved:0, tokenMeasured:0,
+  providerInputTokens:0, providerOutputTokens:0, providerCacheReadTokens:0, providerCacheWriteTokens:0,
+  meteredContextTokens:0, meteredProviderTurns:0,
+  unknownChecks:0, timedCalls:0, toolMs:0, batchMs:0, batchReads:0, reused:0, batchCharsRemoved:0 })
+export const safeFile = path => typeof path==='string' && /^[\p{L}\p{N} ._()/:\\-]{1,180}$/u.test(path) && !isBlockedPath(path)
+export const safeReport = path => safeFile(path)&&typeof path==='string'&&!/^(?:[a-z]:|[/\\])/i.test(path)&&!path.split(/[\\/]/).includes('..')
+const envLimit=(name,fallback,min,max)=>{
+  const value=Number(process.env[name])
+  return Number.isFinite(value)?Math.max(min,Math.min(max,Math.floor(value))):fallback
+}
+export const historyLimit=()=>envLimit('DSH_FLOW_MAX_HISTORY',32,4,100)
+export const task = () => ({turn:0,messageId:'',files:[],outstanding:[],scope:'',done:[],lastError:'',check:'',reminded:false,plan:[],coverage:[],brief:'',constraints:[]})
+export const taskKey = s => s.task.messageId || 'turn-'+s.task.turn
+
+export function hydrate(s,data) {
+  for (const key of Object.keys(s.m)) if (Number.isSafeInteger(data[key]) && data[key]>=0) s.m[key]=data[key]
+  const t=data.task??{}
+  if (Number.isSafeInteger(t.turn)) s.task.turn=t.turn
+  if (/^[a-z0-9-]{1,80}$/i.test(t.messageId||'')) s.task.messageId=t.messageId
+  if (typeof t.failedOp==='string' && /^[a-f0-9]{64}$/.test(t.failedOp)) s.task.failedOp=t.failedOp
+  if (Array.isArray(t.outstanding)) s.task.outstanding=t.outstanding.filter(safeFile).slice(-128)
+  if(Array.isArray(t.items))s.task.items=t.items.filter(r=>/^[a-f0-9]{64}$/.test(r?.key)&&['accepted','blocked','active'].includes(r.status)&&Array.isArray(r.files)&&r.files.every(safeFile)&&(r.status!=='accepted'||r.files.length)).slice(-32).map(({key,status,files})=>({key,status,files:files.slice(0,8)}))
+  if(Array.isArray(t.plan))s.task.plan=t.plan.filter(item=>typeof item?.title==='string'&&item.title.length>0&&item.title.length<=140&&typeof item.acceptance==='string'&&item.acceptance.length>0&&item.acceptance.length<=300&&Array.isArray(item.dependsOn)&&item.dependsOn.every(id=>Number.isSafeInteger(id)&&id>0)&&Array.isArray(item.files)&&item.files.every(safeFile)&&(item.command===undefined||validTestCommand(item.command))&&(item.coverageReport===undefined||safeReport(item.coverageReport))).slice(0,32).map((item,index)=>({key:digest([index+1,item.title].join('|')),title:item.title,acceptance:item.acceptance,dependsOn:[...new Set(item.dependsOn)].slice(0,32),files:[...new Set(item.files)].slice(0,8),test:!!item.test,command:item.command,autoAccept:!!item.autoAccept,coverageReport:item.coverageReport,coverageRequired:!!item.coverageRequired,minimumCoverage:Number.isFinite(item.minimumCoverage)?Number(item.minimumCoverage):undefined}))
+  if(Array.isArray(t.coverage))s.task.coverage=t.coverage.filter(row=>safeFile(row?.file)&&Number.isFinite(row?.linePercent)).slice(-128).map(row=>({file:row.file,linePercent:Number(row.linePercent),branchPercent:Number.isFinite(row.branchPercent)?Number(row.branchPercent):null,functionPercent:Number.isFinite(row.functionPercent)?Number(row.functionPercent):null,format:typeof row.format==='string'?row.format.slice(0,32):'unknown'}))
+  if(Array.isArray(t.evidence))s.task.evidence=t.evidence.filter(e=>safeFile(e?.file)&&safeFile(e?.test)&&Number.isSafeInteger(e.edit)).slice(-64).map(({file,test,edit})=>({file,test,edit}))
+  if(t.audit&&Array.isArray(t.audit.gaps))s.task.audit={gaps:t.audit.gaps.filter(Number.isSafeInteger).slice(0,32),checks:Number(t.audit.checks)||0,pending:Number(t.audit.pending)||0}
+  if(Array.isArray(t.checked))s.task.checked=t.checked.filter(safeFile).slice(-128)
+  if (['partial','suite','unknown','configured'].includes(t.scope)) s.task.scope=t.scope
+  if (Array.isArray(t.done)) s.task.done=t.done.filter(x=>typeof x==='string' && /^[\w.-]{1,64}$/.test(x)).slice(-6)
+  if (Array.isArray(t.files)) s.task.files=t.files.filter(safeFile).slice(-8)
+  if (['failed','unknown','passed'].includes(t.check)) s.task.check=t.check
+  if (/^[\w.-]{1,64}$/.test(t.lastError||'')) s.task.lastError=t.lastError
+  if (typeof t.brief==='string') s.task.brief=sanitizeBriefText(t.brief).slice(0,taskBriefLimit)
+  if (Array.isArray(t.constraints)) s.task.constraints=[...new Set(t.constraints.filter(x=>typeof x==='string'&&x.trim()).map(x=>sanitizeBriefText(x).slice(0,160)).filter(Boolean))].slice(0,taskConstraintLimit)
+  s.task.reminded=!!s.m.pending && (t.reminded??s.m.reminders>0)
+  s.resume=!!(s.task.turn || s.m.calls || s.m.batches)
+}
+export function emptyState() {
+  return {m:initial(),task:task(),history:[],goal:'',context:false,resume:false,dirty:false,
+    seen:new Map(),queries:0,stepReads:0,key:null,lastSaved:null,recovered:false}
+}
+export function archive(s) {
+  if (!s.task.turn && !s.m.pending) return
+  s.history=[...s.history.filter(x=>taskKey(x)!==taskKey(s)),{task:s.task,pending:s.m.pending}].slice(-historyLimit())
+}
+export function activate(s,entry) {
+  s.task=entry?.task??task()
+  s.m.pending=entry?.pending??0
+  s.goal=''
+  s.context=false
+  s.resume=!!entry
+  s.seen.clear()
+  s.window=[]
+  s.key=null
+  s.queries=0
+  s.dirty=true
+}
+// Serialize disk transactions across DSH processes. Never hold the lock while a tool runs.
+export async function locked(path,fn) {
+  const lock=path+'.lock'
+  for(let n=0;;n++) {
+    try {await writeFile(lock,String(process.pid),{flag:'wx',mode:0o600});break}
+    catch(err) {
+      if (!['EEXIST','EPERM','EBUSY'].includes(err.code) || n>=120) throw err
+      if (n%20===0) {
+        try {
+          const info=await stat(lock)
+          if (Date.now()-info.mtimeMs>30000) {
+            const owner=Number(await readFile(lock,'utf8'))
+            let stale=!Number.isInteger(owner) || owner<1 || owner>2147483647
+            if (!stale) try { process.kill(owner,0) } catch (e) { stale=e.code==='ESRCH' }
+            if (stale && (await stat(lock)).mtimeMs===info.mtimeMs) await rm(lock,{force:true})
+          }
+        } catch { /* Another instance released it. */ }
+      }
+      await delay(10+n%7)
+    }
+  }
+  try {return await fn()} finally {await rm(lock,{force:true})}
+}
+export async function restore(s,path) {
+  for (const file of [path,path+'.bak']) {
+    try {
+      const raw=await readFile(file,'utf8')
+      const data=JSON.parse(raw)
+      if (!Number.isSafeInteger(data?.calls) || data.calls<0) throw Error('Invalid checkpoint')
+      if (raw===s.lastSaved && file===path) return
+      const prior=s.lastSaved ? JSON.parse(s.lastSaved) : {}
+      const fresh=emptyState()
+      hydrate(fresh,data)
+      if (Array.isArray(data.history)) for (const entry of data.history.slice(-historyLimit())) {
+        if (!entry?.task) continue
+        const slot=emptyState()
+        hydrate(slot,entry)
+        fresh.history.push({task:slot.task,pending:slot.m.pending})
+      }
+      // Only buffered statistics can still be dirty here. Task transitions are committed immediately.
+      if (s.dirty && !s.recovered) {
+        for (const k of Object.keys(fresh.m)) if (k!=='pending') fresh.m[k]+=Math.max(0,s.m[k]-(prior[k]??0))
+        fresh.dirty=true
+      }
+      if (s.lastSaved && taskKey(fresh)===taskKey(s)) {
+        fresh.context=s.context
+        fresh.goal=s.goal
+        fresh.resume=s.resume
+      }
+      Object.assign(s,fresh)
+      s.lastSaved=raw
+      s.recovered=file!==path
+      if (s.recovered) s.dirty=true
+      return
+    } catch (err) {
+      if (err.code!=='ENOENT') console.warn('[dsh-flow] 无法加载进度，尝试备用检查点。')
+    }
+  }
+  // A different instance cleared the checkpoint. Discard buffered state from before that clear.
+  if (s.lastSaved) Object.assign(s,emptyState())
+}
+export async function save(s,path,dir) {
+  if (!s.dirty) return
+  const tmp=path+'.'+randomUUID()+'.tmp'
+  try {
+    await mkdir(dir,{recursive:true})
+    const raw=JSON.stringify({...s.m,task:s.task,history:s.history,savedAt:new Date().toISOString()})
+    if (s.lastSaved && !s.recovered) {
+      await writeFile(tmp,s.lastSaved,{flag:'wx',mode:0o600})
+      await rename(tmp,path+'.bak')
+    }
+    await writeFile(tmp,raw,{flag:'wx',mode:0o600})
+    await rename(tmp,path)
+    s.lastSaved=raw
+    s.recovered=false
+    s.dirty=false
+    s.saveError=false
+  } catch {
+    if (!s.saveError) console.warn('[dsh-flow] 自动进度写入失败，将在下一次保存时重试。')
+    s.saveError=true
+    await rm(tmp,{force:true}).catch(()=>{})
+  }
+}

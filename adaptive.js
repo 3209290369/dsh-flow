@@ -3,6 +3,7 @@ import {readFile,writeFile,rename,rm,mkdir} from 'node:fs/promises'
 import {join} from 'node:path'
 import {memory,projectCounts} from './engine.js'
 import {locked} from './tracker.js'
+import {hostConcurrencyLimit} from './host-limiter.js'
 
 const digest=s=>createHash('sha256').update(s).digest('hex')
 const valid=([k,n])=>/^[a-f0-9]{64}$/.test(k)&&Number.isSafeInteger(n)&&n>0&&n<=100
@@ -12,7 +13,7 @@ async function load(file){
     return {pairs:new Map(Object.entries(d.pairs??{}).filter(valid).slice(-256)),
       cost:Number.isFinite(d.cost)?Math.min(10000,Math.max(0,d.cost)):0,
       latency:Number.isFinite(d.latency)?Math.min(60000,Math.max(0,d.latency)):0,
-      policyConcurrency:Number.isSafeInteger(d.policyConcurrency)?Math.min(4,Math.max(1,d.policyConcurrency)):undefined}
+      policyConcurrency:Number.isSafeInteger(d.policyConcurrency)?Math.min(16,Math.max(1,Math.min(hostConcurrencyLimit(),d.policyConcurrency))):undefined}
   }catch{return {pairs:new Map(),cost:0,latency:0}}
 }
 export async function learn(agent,dir){

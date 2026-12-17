@@ -1,13 +1,26 @@
 {
   "name": "dsh-flow",
   "displayName": "dsh-flow",
-  "version": "3.3.7",
+  "version": "3.4.1",
   "description": "A DeepSeek Harness plugin for automatic file prefetching, parallel reads, content deduplication, and task progress tracking.",
   "type": "module",
-  "exports": "./index.js",
+  "engines": {
+    "node": ">=24"
+  },
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js"
+  },
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-plugin-manager",
+        "@deepseek-ai/dsh-client-ui-renderer"
+      ],
+      "platform": "web"
     }
   },
   "scripts": {
@@ -15,7 +28,8 @@
     "eval:plan": "node plan-eval.mjs",
     "eval:recorded": "node plan-eval.mjs --recorded eval/recorded-deepseek-v4.1-flash.jsonl",
     "bench": "node bench.cjs",
-    "patch:host": "node host-patch/reapply-host-patch.mjs"
+    "patch:host": "node host-patch/reapply-host-patch.mjs",
+    "restore:host": "node host-patch/reapply-host-patch.mjs --restore"
   },
   "optionalDependencies": {
     "@electron/asar": "^4.3.4"
@@ -26,27 +40,63 @@
   },
   "files": [
     "index.js",
+    "client.js",
+    "runtime.js",
+    "runtime-trace.js",
+    "runtime-trace-hook.mjs",
+    "runtime-trace-core.mjs",
+    "runtime-trace",
     "workflow.js",
+    "context-message.js",
+    "workflow-config.js",
+    "read-request.js",
+    "read-batch.js",
+    "progressive-read.js",
+    "import-resolver.js",
+    "multilingual.js",
+    "sensitive.js",
     "tracker.js",
+    "checkpoint-store.js",
+    "progress-store.js",
+    "task-brief.js",
+    "plan-audit.js",
+    "test-verification.js",
     "engine.js",
+    "token-meter.js",
+    "host-limiter.js",
+    "host-stream.js",
+    "host-runtime.js",
+    "host-patch-control.js",
     "adaptive.js",
     "analyzers.js",
     "runners.js",
     "stream-adapter.js",
     "coverage.js",
+    "evidence.js",
     "commands.js",
     "dependencies.js",
+    "build-manifests.js",
     "review.js",
     "cordis.patch.yml",
     "flow.test.js",
     "bench.cjs",
     "bench.ps1",
-    "host-patch/dsh-agent-loop-index.js",
+    "host-patch/compat.json",
+    "host-patch/dsh-flow-continuation.snippet.js",
+    "host-patch/dsh-flow-continuation.v1.snippet.js",
+    "host-patch/patch-lib.mjs",
     "host-patch/reapply-host-patch.mjs",
+    "host-patch/vendor",
     "plan-eval.mjs",
     "eval/plan-cases.json",
     "eval/dsh-log-to-case.mjs",
     "eval/recorded-deepseek-v4.1-flash.jsonl",
+    "verification-3.4.1.md",
+    "verification-3.4.0.md",
+    "verification-3.3.11.md",
+    "verification-3.3.10.md",
+    "verification-3.3.9.md",
+    "verification-3.3.8.md",
     "verification-3.3.7.md",
     "verification-3.3.6.md",
     "verification-3.0.0.md",

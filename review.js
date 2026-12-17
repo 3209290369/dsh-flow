@@ -3,19 +3,33 @@ import {posix} from 'node:path'
 import {canonical} from './engine.js'
 import {validTestCommand} from './commands.js'
 import {detectProjectRunners} from './runners.js'
+import {withRuntimeTraceEnvironment} from './runtime-trace.js'
+import {testIntent, codeChangeIntent, restrictedIntent} from './multilingual.js'
 
-const requestsTest=/(?:运行|执行|跑|完成|进行|并|再|然后|后|做)(?:一下|相关|单元|自动化|回归|全部|所有|对应|\s)*(?:测试|验证)|\brun (?:the )?(?:unit )?tests?\b/i
-const changesCode=/(?:修改|改动|编辑|新增|添加|实现|修复|优化|重构|开发|更新|创建|删除|\b(?:implement|fix|refactor|update|add|create|change|modify)\b)/i
-const restricted=/不(?!正确|一致|匹配|正常|生效|稳定|足|兼容|断|通过的问题)|别(?!名)|勿|禁止|先停|暂停|无需|只读|只看|仅(?!输出|报告|返回)|只改|先问|先确认|假设|如果|如何|示例|跳过|取消测试|\b(?:not|don't|skip|without|avoid|stop|only|never)\b/i
+const requestsTest=testIntent
+const changesCode=codeChangeIntent
+const restricted=restrictedIntent
 export function startTurn(text,binding,turn){
   return {turn,key:binding?.key,edits:binding?.edits??0,check:(requestsTest.test(text)||changesCode.test(text))&&!restricted.test(text),
     skip:restricted.test(text),reviewed:false}
 }
-const pathOK=p=>/^(?:[\w-]+\/)*[\w][\w.-]*\.(?:js|cjs|mjs|ts|py)$/.test(p)&&!/(?:^|\/)(?:vendor|node_modules|dist|build)\//.test(p)
+const pathOK=p=>/^(?:[\w-]+\/)*[\w][\w.-]*\.(?:js|cjs|mjs|ts|py|go|rb|php)$/.test(p)&&!/(?:^|\/)(?:vendor|node_modules|dist|build)\//.test(p)
 function targets(path){
   const src=canonical(path)
   if(!pathOK(src))return []
   const ext=posix.extname(src),base=posix.basename(src,ext),dir=posix.dirname(src)
+  if(ext==='.go'){
+    if(/_test\.go$/.test(base))return [src]
+    return [posix.join(dir,base+'_test.go')]
+  }
+  if(ext==='.rb'){
+    if(/(?:^test_|_test$|_spec$)/.test(base))return [src]
+    return [...new Set([dir,'spec','test'].flatMap(d=>[posix.join(d,base+'_spec.rb'),posix.join(d,base+'_test.rb'),posix.join(d,'test_'+base+'.rb')]))]
+  }
+  if(ext==='.php'){
+    if(/Test$/.test(base))return [src]
+    return [...new Set([dir,'tests',posix.join('tests',dir)].flatMap(d=>[posix.join(d,base+'Test.php'),posix.join(d,base+'.test.php')]))]
+  }
   const names=ext==='.py'?['test_'+base+'.py',base+'_test.py']:[base+'.test'+ext,base+'.spec'+ext]
   if(names.some(n=>n===posix.basename(src))||/(?:^test_|\.test$|\.spec$|_test$)/.test(base))return [src]
   return [...new Set([dir,dir.replace(/^src(?=\/|$)/,'tests'),posix.join('tests',dir)].flatMap(d=>names.map(n=>posix.join(d,n))))]
@@ -23,7 +37,8 @@ function targets(path){
 async function call(tools,agent,signal,name,args){
   signal?.throwIfAborted()
   const id='flow-'+randomUUID()
-  const response=await tools.execute({agent,signal,calls:[{name,id,arguments:JSON.stringify(args)}]})
+  const run=()=>tools.execute({agent,signal,calls:[{name,id,arguments:JSON.stringify(args)}]})
+  const response=(name==='bash'||name==='pwsh')?await withRuntimeTraceEnvironment(run,agent?.session?.header?.cwd):await run()
   signal?.throwIfAborted()
   const row=response.results[0]
   if(row?.callId===id)return row.result
@@ -44,6 +59,12 @@ async function readCoverageReport(tools,agent,signal,path){
     offset=Number(next)
   }
   return parts.join('\n')
+}
+async function withTestReport(tools,agent,signal,result,path){
+  if(!path)return result
+  const report=await readCoverageReport(tools,agent,signal,path)
+  if(!report)return result
+  return {...result,content:[...(result.content??[]),{type:'text',text:`[flow-test-report]\n${report}`}]}
 }
 async function discoverCoverageReports(tools,agent,signal){
   const result=await call(tools,agent,signal,'glob',{pattern:'{coverage/lcov.info,coverage/lcov-report/lcov.info,coverage/coverage-final.info,coverage/coverage-final.json,coverage/cobertura-coverage.xml,coverage.xml,cobertura.xml}'})
@@ -79,7 +100,9 @@ export async function review(tools,journal,event,turn){
       const result=await call(tools,agent,signal,shell,args)
       if(!valid())return
       if(!result)throw Error('测试结果缺失')
-      await journal.record({agent,name:shell,arguments:args},result,false,0,undefined,false,bound)
+      const recorded=await withTestReport(tools,agent,signal,result,item.testReport)
+      if(!valid())return
+      await journal.record({agent,name:shell,arguments:args},recorded,false,0,undefined,false,bound)
       stats=await journal.stats(agent)
       if(!result.isError&&stats.task.check==='passed'&&item.coverageRequired&&valid()){
         const currentCoverage=stats.checklist.find(x=>x.id===item.id)?.coverage
@@ -121,6 +144,9 @@ export async function review(tools,journal,event,turn){
       const test=hits[0],shell=process.platform==='win32'?'pwsh':'bash'
       const command=test.endsWith('.py')?'python -m pytest '+test:
         test.endsWith('.ts')?'node --experimental-strip-types --test --test-isolation=none '+test:
+        test.endsWith('.go')?'go test ./'+(posix.dirname(test)==='.'?'':posix.dirname(test)):
+        test.endsWith('.rb')?'bundle exec rspec '+test:
+        test.endsWith('.php')?'vendor/bin/phpunit '+test:
           'node --test --test-isolation=none '+test
       const args={command,description:'Run the matching test for the edited module',timeoutMs:20000}
       const result=await call(tools,agent,signal,shell,args)
@@ -148,7 +174,7 @@ export async function review(tools,journal,event,turn){
     stats=await journal.stats(agent)
   }
   if(!valid())return
-  const gaps=stats.checklist.filter(x=>x.files.length===0&&!x.test&&!x.accepted&&/创建|添加|增加|修复|实现|修改|优化|开发|登录|注册|找回密码|\.[a-z]{1,5}\b/i.test(x.label)).map(x=>x.id)
+  const gaps=stats.checklist.filter(x=>x.files.length===0&&!x.test&&!x.accepted&&(codeChangeIntent.test(x.label)||/登录|注册|找回密码|login|register|reset|home|iniciar sesión|registro|connexion|inscription|anmeldung|registrierung|ログイン|登録|로그인|회원가입|\.[a-z]{1,5}\b/iu.test(x.label))).map(x=>x.id)
   const missingEvidence=stats.checklist.filter(x=>x.ready&&!x.accepted&&(
     x.coverageRequired&&x.coverage.status!=='met'||
     x.test&&x.files.length>0&&x.evidence.length===0

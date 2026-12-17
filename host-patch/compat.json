@@ -1,0 +1,15 @@
+{
+  "schema": 1,
+  "hostPackage": "@deepseek-ai/dsh-desktop",
+  "hosts": {
+    "0.3.0-rc.2": {
+      "dsh/node_modules/@deepseek-ai/dsh-agent-loop/lib/index.js": {
+        "sourceSha256": "0fd3fdba8bc06c1b88e364495b93ee19809f6ea55eb9d00ab52268b2dc3c14d0",
+        "patchedSha256": "e7c3855c1ba6bac6dcb8ed9fa512efbfc74955f25339263c822172863e421a32",
+        "legacyPatchedSha256": {
+          "33be0158c785b719432a5e6916c497b8af17d8a72cbd387074ecfcbf16051ada": "dsh-flow-continuation.v1.snippet.js"
+        }
+      }
+    }
+  }
+}

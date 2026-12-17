@@ -1,4 +1,5 @@
 import fs from 'node:fs'
+import './runtime.js'
 import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { createRequire } from 'node:module'
@@ -28,12 +29,29 @@ const link = join(root, 'node_modules', name)
 const source = `file:./vendor/${name}`
 if (config.dependencies[name] && config.dependencies[name] !== source) throw Error('已有其他来源的同名插件')
 if (process.argv[2] === 'disable') {
+  try {
+    const { restoreHostPatch } = await import('./host-patch/reapply-host-patch.mjs')
+    const restored = await restoreHostPatch()
+    if (restored?.skipped) {
+      console.log('Host patch not present:', restored.reason)
+    } else {
+      console.log('Host patch restored:', restored.backup)
+    }
+  } catch (error) {
+    console.warn('警告：未能自动恢复宿主补丁，请退出 DSH 后运行 node host-patch/reapply-host-patch.mjs --restore。原因:', error?.message ?? String(error))
+  }
   config.dsh.profile.bundles = bundles.filter(x => x !== name)
 } else {
   fs.mkdirSync(vendor, { recursive: true })
-  for (const file of ['adaptive.js','analyzers.js','runners.js','coverage.js','commands.js','dependencies.js','review.js','engine.js','tracker.js','workflow.js','stream-adapter.js','index.js','cordis.patch.yml','package.json']) {
+  for (const file of ['adaptive.js','analyzers.js','runners.js','coverage.js','evidence.js','commands.js','dependencies.js','build-manifests.js','review.js','engine.js','token-meter.js','host-limiter.js','host-stream.js','host-runtime.js','host-patch-control.js','client.js','tracker.js','context-message.js','checkpoint-store.js','progress-store.js','task-brief.js','plan-audit.js','test-verification.js','workflow.js','workflow-config.js','read-request.js','read-batch.js','progressive-read.js','import-resolver.js','multilingual.js','sensitive.js','stream-adapter.js','runtime-trace.js','runtime-trace-hook.mjs','runtime-trace-core.mjs','index.js','runtime.js','cordis.patch.yml','package.json','README.md','verification-3.4.1.md','verification-3.4.0.md']) {
     fs.copyFileSync(new URL(file, import.meta.url), join(vendor, file))
   }
+  fs.mkdirSync(join(vendor, 'host-patch'), { recursive: true })
+  for (const file of ['compat.json','dsh-flow-continuation.snippet.js','dsh-flow-continuation.v1.snippet.js','patch-lib.mjs','reapply-host-patch.mjs']) {
+    fs.copyFileSync(new URL('host-patch/' + file, import.meta.url), join(vendor, 'host-patch', file))
+  }
+  fs.cpSync(new URL('host-patch/vendor', import.meta.url), join(vendor, 'host-patch', 'vendor'), { recursive: true })
+  fs.cpSync(new URL('runtime-trace', import.meta.url), join(vendor, 'runtime-trace'), { recursive: true })
   if (!fs.existsSync(link)) {
     fs.mkdirSync(dirname(link), { recursive: true })
     fs.symlinkSync(vendor, link, 'junction')

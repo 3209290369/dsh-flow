@@ -1,5 +1,9 @@
-import {createHash} from 'node:crypto'
+import {createHash, randomUUID} from 'node:crypto'
+import {mkdir, readFile, rename, rm, rmdir, writeFile} from 'node:fs/promises'
+import {dirname, join} from 'node:path'
 import {scanDependencies} from './dependencies.js'
+import {dependencyIntent, dependencyRestriction} from './multilingual.js'
+import {isBlockedPath,containsSecretContent} from './sensitive.js'
 
 // Keep path identity conservative. Do not collapse symlink/.., UNC or drive prefixes.
 export function canonical(p) {
@@ -48,10 +52,18 @@ export function memory(agent){
   if(!states.has(agent)) states.set(agent,{anchors:new Map(),edges:new Map(),suggestions:new Map(),predicted:new Set(),step:0,epoch:0})
   return states.get(agent)
 }
-export function invalidate(agent,clear=false){
+// Abort in-flight work and start a new epoch without discarding literal anchors.
+// User turns and ordinary tool calls do not remove earlier tool output from the model context.
+export function interrupt(agent){
   if(!agent) return
   const s=memory(agent)
-  s.controller?.abort();s.controller=undefined;s.epoch++;s.anchors.clear();s.predicted.clear();s.previous=undefined
+  s.controller?.abort();s.controller=undefined;s.epoch++;s.predicted.clear();s.previous=undefined
+}
+export function invalidate(agent,clear=false,{keepAnchors=false}={}){
+  if(!agent) return
+  const s=memory(agent)
+  interrupt(agent)
+  if(!keepAnchors){s.anchors.clear();scheduleAnchorSave(agent)}
   if(clear){s.symbols?.clear();s.edges.clear();s.suggestions.clear();s.analyzerCache?.clear();s.coverageFiles?.clear();s.tsAliases=undefined;s.tsAliasesLoaded=false;s.misses=0;s.latency=0;s.errors=0}
 }
 export function begin(agent,step,user){
@@ -59,10 +71,12 @@ export function begin(agent,step,user){
   const s=memory(agent)
   if(user){
     s.misses=s.predicted.size?(s.misses||0)+1:s.misses||0
-    invalidate(agent)
+    interrupt(agent)
     s.offered=undefined;s.rereads=undefined
   }
-  s.step=step??s.step+1
+  // Host step counters can restart at 1 on a new user turn. Keep a monotonic
+  // session sequence so anchors from earlier turns remain addressable.
+  s.step=Math.max(Number.isSafeInteger(step)?step:0,s.step+1)
 }
 export function observe(agent,path,text,explicit=true){
   if(!agent)return false
@@ -95,10 +109,10 @@ export function observe(agent,path,text,explicit=true){
 export function observeCoverage(agent,paths){
   if(!agent||!Array.isArray(paths))return
   const s=memory(agent)
-  s.coverageFiles=new Set(paths.map(canonical).filter(Boolean).slice(0,8))
+  s.coverageFiles=new Set(paths.map(canonical).filter(Boolean).slice(0,32))
 }
 export function predict(agent,paths,input){
-  if(!agent || paths.length!==1 || !/依赖|关联文件|调用链|相关模块|dependencies/i.test(input) || /仅(?!输出|返回|回答)|只(?!输出|返回|回答)|不要|禁止|不许|无需|排除|不含|除了|不读|不看|without|only/i.test(input))return []
+  if(!agent || paths.length!==1 || !dependencyIntent.test(input) || dependencyRestriction.test(input))return []
   const s=memory(agent),p=paths[0],counts=s.edges.get(p)??new Map()
   const candidates=new Set(s.suggestions.get(p))
   for(const file of counts.keys())candidates.add(file)
@@ -108,6 +122,106 @@ export function predict(agent,paths,input){
 }
 const hash=text=>createHash('sha256').update(text).digest('hex')
 const eof=/\(End of file - total \d+ lines\)\s*$/
+const sensitiveAnchorPath = isBlockedPath
+const MAX_ANCHORS=24
+const MAX_CACHED_ANCHORS=32
+const ANCHOR_CACHE_TTL_MS=7*24*60*60*1000
+const anchorDirs=new WeakMap()
+const anchorCacheStates=new WeakMap()
+const sessionId=agent=>agent?.session?.header?.id
+
+function buildAnchor(path,text,{step,partial=false,log=false,changed=false}={}){
+  const lines=text.split('\n'),blocks=log?[]:sections(text),blockStarts=new Map()
+  for(const b of blocks){
+    const starts=blockStarts.get(b.key)??[]
+    starts.push(b.start);blockStarts.set(b.key,starts)
+  }
+  const positions=new Map()
+  for(let i=0;i<lines.length;i++)if(lines[i]&&!positions.has(lines[i]))positions.set(lines[i],i)
+  return {blocks:blockStarts,path,key:hash(text),text,step,partial,log,lines,positions,changed}
+}
+function cacheState(agent){
+  if(!anchorCacheStates.has(agent))anchorCacheStates.set(agent,{restored:false,promise:Promise.resolve(),timer:null,dirty:false})
+  return anchorCacheStates.get(agent)
+}
+function anchorFile(agent,dir=anchorDirs.get(agent)){
+  const id=sessionId(agent)
+  return typeof dir==='string'&&typeof id==='string'&&id ? join(dir,'anchors',hash(id)+'.json') : undefined
+}
+export function configureAnchorCache(agent,dir){
+  if(agent&&typeof dir==='string'&&dir)anchorDirs.set(agent,dir)
+}
+export async function restoreAnchorCache(agent){
+  const file=anchorFile(agent),cs=cacheState(agent)
+  if(!file||cs.restored)return cs.promise
+  cs.restored=true
+  cs.promise=(async()=>{
+    try{
+      const raw=await readFile(file,'utf8'),data=JSON.parse(raw)
+      if(!data||data.version!==1||!Array.isArray(data.anchors))return
+      if(!Number.isFinite(data.savedAt)||Date.now()-data.savedAt>ANCHOR_CACHE_TTL_MS){await rm(file,{force:true}).catch(()=>{});return}
+      const s=memory(agent)
+      for(const row of data.anchors.slice(-MAX_CACHED_ANCHORS)){
+        if(!row||typeof row.path!=='string'||row.path.length>4096||typeof row.text!=='string'||!row.text||row.text.length>64000)continue
+        if(sensitiveAnchorPath(row.path)||containsSecretContent(row.text))continue
+        if(s.anchors.has(canonical(row.path)))continue
+        const lines=row.text.split('\n')
+        if(lines.length>2000)continue
+        const anchor=buildAnchor(canonical(row.path),row.text,{step:Number.isSafeInteger(row.step)?row.step:0,partial:!!row.partial,log:!!row.log,changed:!!row.changed})
+        s.anchors.set(anchor.path,anchor)
+        s.step=Math.max(s.step,anchor.step)
+      }
+      while(s.anchors.size>MAX_ANCHORS)s.anchors.delete(s.anchors.keys().next().value)
+    }catch{ /* Missing or corrupt cache is non-fatal; dedup starts fresh. */ }
+  })()
+  return cs.promise
+}
+async function writeAnchorCache(agent){
+  const file=anchorFile(agent)
+  if(!file)return
+  const s=states.get(agent)
+  const rows=[]
+  for(const a of s?.anchors.values()??[]){
+    if(sensitiveAnchorPath(a.path)||containsSecretContent(a.text)||a.text.length>64000)continue
+    rows.push({path:a.path,text:a.text,step:a.step,partial:!!a.partial,log:!!a.log,changed:!!a.changed})
+  }
+  if(!rows.length){await rm(file,{force:true}).catch(()=>{});return}
+  const dir=dirname(file)
+  await mkdir(dir,{recursive:true})
+  const temp=join(dir,`.${randomUUID()}.tmp`)
+  const payload=JSON.stringify({version:1,savedAt:Date.now(),anchors:rows.slice(-MAX_CACHED_ANCHORS)})
+  try{
+    await writeFile(temp,payload,{flag:'wx',mode:0o600})
+    await rename(temp,file)
+  }catch(err){await rm(temp,{force:true}).catch(()=>{});throw err}
+}
+export function scheduleAnchorSave(agent){
+  if(!anchorFile(agent))return
+  const cs=cacheState(agent)
+  cs.dirty=true
+  if(cs.timer)return
+  cs.timer=setTimeout(()=>{
+    cs.timer=null
+    cs.promise=cs.promise.then(()=>{if(!cs.dirty)return;cs.dirty=false;return writeAnchorCache(agent)}).catch(()=>{})
+  },120)
+  cs.timer.unref?.()
+}
+export async function flushAnchorCache(agent){
+  if(!anchorFile(agent))return
+  const cs=cacheState(agent)
+  if(cs.timer){clearTimeout(cs.timer);cs.timer=null}
+  if(!cs.dirty)return cs.promise
+  cs.promise=cs.promise.then(()=>{if(!cs.dirty)return;cs.dirty=false;return writeAnchorCache(agent)}).catch(()=>{})
+  await cs.promise
+}
+export async function clearAnchorCache(agent,dir=anchorDirs.get(agent)){
+  const s=states.get(agent)
+  if(s){s.anchors.clear();anchorCacheStates.set(agent,{restored:true,promise:Promise.resolve(),timer:null,dirty:false})}
+  const file=anchorFile(agent,dir)
+  if(!file)return
+  await rm(file,{force:true}).catch(()=>{})
+  await rmdir(dirname(file)).catch(()=>{})
+}
 // A reference always points directly to a literal, never another reference.
 export function encode(agent,path,text,{local,partial=false,log=false,force=false}={}){
   if(!agent||!text||path.length>4096||text.length>64000||(!log&&!partial&&!eof.test(text)))return
@@ -176,16 +290,10 @@ export function encode(agent,path,text,{local,partial=false,log=false,force=fals
       if(JSON.stringify(delta).length+80<text.length)return delta
     }
   }
-  if(old && old.step===s.step && old.key!==key){s.anchors.delete(p);return}
-  const blockStarts=new Map()
-  for(const b of blocks){
-    const starts=blockStarts.get(b.key)??[]
-    starts.push(b.start);blockStarts.set(b.key,starts)
-  }
-  const anchor={blocks:blockStarts,path:p,key,text,step:s.step,partial,log,lines,positions:new Map()}
-  for(let i=0;i<lines.length;i++)if(lines[i]&&!anchor.positions.has(lines[i]))anchor.positions.set(lines[i],i)
-  s.anchors.set(p,anchor);local?.set(p,anchor)
-  while(s.anchors.size>24)s.anchors.delete(s.anchors.keys().next().value)
+  if(old && old.step===s.step && old.key!==key){s.anchors.delete(p);scheduleAnchorSave(agent);return}
+  const anchor=buildAnchor(p,text,{step:s.step,partial,log})
+  s.anchors.set(p,anchor);local?.set(p,anchor);scheduleAnchorSave(agent)
+  while(s.anchors.size>MAX_ANCHORS)s.anchors.delete(s.anchors.keys().next().value)
 }
 
 const declarationKeywords=new Set(['if','for','while','switch','catch','with','match','return','throw','new','delete','await','yield'])
@@ -196,17 +304,25 @@ function declaration(raw) {
   if(heading)return {kind:'paragraph',name:heading[1].slice(0,100),indent,braced:false}
   let m=/^(?:(?:export|default|declare|abstract|sealed|partial|internal|public|private|protected|static|async)\s+)*(class|interface|struct|trait|enum)\s+([\w$]+)/.exec(trimmed)
   if(m)return {kind:'class',name:m[2].slice(0,100),indent,braced:null}
-  m=/^(?:export\s+)?(?:default\s+)?(?:async\s+)?function\s+([\w$]+)/.exec(trimmed)
+  m=/^module\s+([\w$]+)/.exec(trimmed)
+  if(m)return {kind:'class',name:m[1].slice(0,100),indent,braced:null}
+  m=/^(?:unsafe\s+)?impl(?:\s*<[^>]*>)?\s+(?:[\w$:<>]+\s+for\s+)?([\w$]+)/.exec(trimmed)
+  if(m)return {kind:'class',name:m[1].slice(0,100),indent,braced:null}
+  m=/^type\s+([\w$]+)\s+(?:struct|interface)\b/.exec(trimmed)
+  if(m)return {kind:'class',name:m[1].slice(0,100),indent,braced:null}
+  m=/^(?:export\s+)?(?:default\s+)?(?:async\s+)?function\s*\*?\s*([\w$]+)/.exec(trimmed)
   if(m)return {kind:'function',name:m[1].slice(0,100),indent,braced:null}
-  m=/^(?:async\s+)?def\s+([\w$]+)/.exec(trimmed)
+  m=/^(?:async\s+)?def\s+(?:self\.)?([\w$]+[?!]?)/.exec(trimmed)
   if(m)return {kind:'function',name:m[1].slice(0,100),indent,braced:false}
   m=/^(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:unsafe\s+)?fn\s+([\w$]+)/.exec(trimmed)
   if(m)return {kind:'function',name:m[1].slice(0,100),indent,braced:null}
   m=/^func\s+(?:\([^)]*\)\s*)?([\w$]+)/.exec(trimmed)
   if(m)return {kind:'function',name:m[1].slice(0,100),indent,braced:null}
+  m=/^(?:(?:public|private|internal|fileprivate|open|static|class|override|suspend|inline|operator|tailrec|external)\s+)*(?:func|fun)\s+(?:<[^>]*>\s*)?([\w$]+)/.exec(trimmed)
+  if(m)return {kind:'function',name:m[1].slice(0,100),indent,braced:null}
   m=/^(?:export\s+)?(?:const|let|var)\s+([\w$]+)\s*=\s*(?:async\s*)?(?:\([^)]*\)|[\w$]+)\s*=>/.exec(trimmed)
   if(m)return {kind:'function',name:m[1].slice(0,100),indent,braced:null}
-  m=/^\s*(?:(?:public|private|protected|internal|static|async|final|abstract|override|virtual|sealed|synchronized|extern)\s+)*(?:[\w$<>[\],.?]+\s+)?([A-Za-z_$][\w$]*)\s*\([^;{}]*\)\s*(?:throws\s+[\w,.\s]+)?\{\s*$/.exec(raw)
+  m=/^\s*\*?\s*(?:(?:public|private|protected|internal|static|async|final|abstract|override|virtual|sealed|synchronized|extern)\s+)*(?:[\w$<>[\],.?]+\s+)?([A-Za-z_$][\w$]*)\s*\([^;{}]*\)\s*(?:throws\s+[\w,.\s]+)?\{\s*$/.exec(raw)
   if(m&&!declarationKeywords.has(m[1])&&!/^[A-Z_]+$/.test(m[1]))return {kind:'function',name:m[1].slice(0,100),indent,braced:true}
   return null
 }
@@ -257,13 +373,23 @@ export function sections(text){
     let end=i
     if(def.kind!=='paragraph'){
       const hasBrace=/[{}]/.test(raw)
-      if(/^\s*(?:async\s+)?def\s+|^\s*class\s+.*:\s*$/.test(raw)){
+      if(/^\s*(?:async\s+)?def\s+.*:\s*$|^\s*class\s+.*:\s*$/.test(raw)){
+        // Python: indentation-delimited blocks.
         const indent=def.indent
         for(let j=i+1;j<lines.length;j++){
           const line=lines[j]
           if(!line.trim()||line.trimStart().startsWith('#'))continue
           const current=line.length-line.trimStart().length
           if(current<=indent)break
+          end=j
+        }
+      }else if(/^\s*(?:def|class|module)\b/.test(raw)&&!hasBrace){
+        // Ruby-style `end`-delimited blocks.
+        let depth=1
+        for(let j=i+1;j<Math.min(lines.length,i+2000);j++){
+          const line=lines[j]
+          if(/^\s*(?:def|class|module|if|unless|case|begin|while|until|for|do)\b/.test(line))depth++
+          if(/^\s*end\b/.test(line)){depth--;if(depth<=0){end=j;break}}
           end=j
         }
       }else if(hasBrace){

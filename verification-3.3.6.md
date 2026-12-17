@@ -14,6 +14,6 @@
 ## 自动化
 
 - `npm test`：130 项通过。
-- `analyzers.integration.test.mjs`：本机 TypeScript 5.9.3 与 Rust cargo 实测通过，Go 因本机未安装而跳过。
+- TypeScript/Go/Rust 真实工具链集成验证：本机 TypeScript 5.9.3 与 Rust cargo 实测通过，Go 因本机未安装而跳过（相关扫描与解析覆盖已并入随包发布的 `flow.test.js`）。
 - `npm run eval:plan`：6/6；`npm run eval:recorded`：3/3。
 - `DSH_BENCH_ITERATIONS=3 bench.ps1`：baseline、duplicates、large、slow、jitter、transient-error、permission-denied、permanent-timeout、multi-agent 和 soak 均运行完成。

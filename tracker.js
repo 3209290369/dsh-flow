@@ -1,138 +1,95 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { setTimeout as delay } from 'node:timers/promises'
-import { mkdir, stat, readFile, rename, rm, writeFile } from 'node:fs/promises'
+import { mkdir, stat, rename, rm, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join, posix } from 'node:path'
 import { parseCoverage } from './coverage.js'
-import { testCommandPattern, validTestCommand } from './commands.js'
-import { observeCoverage } from './engine.js'
+import { validTestCommand } from './commands.js'
+import { clearAnchorCache, flushAnchorCache, observeCoverage } from './engine.js'
+import { isBlockedPath } from './sensitive.js'
+import { taskBriefLimit, taskConstraintLimit, sanitizeBriefText, deriveTaskBrief, deriveTaskConstraints } from './task-brief.js'
+import { namedFiles, auditPlan } from './plan-audit.js'
+import { failedResult, checkText, verification, markChecked, markConfiguredCheck } from './test-verification.js'
+export { verification } from './test-verification.js'
+export { auditPlan } from './plan-audit.js'
+export { deriveTaskBrief, deriveTaskConstraints, sanitizeBriefText } from './task-brief.js'
+export { locked } from './checkpoint-store.js'
+import { continueInput, returnTaskInput, startsTaskInput, followUpStatus, followUpQuestionTerms, followUpRetryPrefix, restrictedIntent, testIntent, coverageIntent, reportingIntent, codeChangeIntent, dependencyIntent, dependencyRestriction, compareIntent, shortReadIntent, uiSemanticIntent, testLabelIntent } from './multilingual.js'
+import { digest, initial, historyLimit, task, taskKey, safeFile, safeReport, hydrate, emptyState, archive, activate, locked, restore, save } from './checkpoint-store.js'
+import { hydrateSharedProgress, saveSharedProgress, loadNote, clearSharedProgress } from './progress-store.js'
+import { contextMessage } from './context-message.js'
 
-const digest = text => createHash('sha256').update(text).digest('hex')
-const initial = () => ({ calls:0, failures:0, repeats:0, retries:0, reads:0, groupedReads:0,
-  readGroups:0, edits:0, reminders:0, checks:0, failedChecks:0, compressions:0,
-  prefetchTurns:0,prefetchFiles:0,prefetchRereads:0,prefetchUnobserved:0,modelSteps:0,modelTokens:0,reviewRuns:0,autoTests:0,
-  prefetched:0,predictions:0,predictionRereads:0,merged:0,stalls:0,
-  charsRemoved:0, batchRetries:0, skippedReads:0, batches:0, batchFailures:0, pending:0,
-  unknownChecks:0, timedCalls:0, toolMs:0, batchMs:0, batchReads:0, reused:0, batchCharsRemoved:0 })
 const sessionId = agent => agent?.session?.header?.id
-const continues = /^(?:好|好的|继续(?:吧|执行|优化|升级|处理|工作|上次的任务)?|接着做|接着来|恢复|再试一次|continue|resume|go on|retry|yes|ok)[。！! .]*$/i
-const returnTask = /^(?:请|帮我)?(?:回到|切回|返回|继续|恢复)(?:上一个|上个|前一个|之前的|刚才的)(?:任务|工作|话题)|^(?:go back to|resume) (?:the )?previous task/i
-const startsTask = /^(?:新任务|换个任务|另外一个任务|重新开始|new task\b)/i
+const continues = continueInput
+const returnTask = returnTaskInput
+const startsTask = startsTaskInput
 function mentions(input,file) {
   const escaped=RegExp.escape(file)
   return new RegExp('(?:^|[^a-zA-Z0-9_./\\\\-])'+escaped+'(?![a-zA-Z0-9_./\\\\-])','u').test(input)
 }
+const returnPrefix = /^(?:请问[，,\s]*)?(?:请|帮我|麻烦)?(?:回到|切回|返回|继续|恢复|resume\b|vuelve\b|volver\b|regresa\b|regresar\b|reviens\b|revenir\b|retourne\b|retourner\b|zurück\b|gehe zurück\b|volte\b|voltar\b|вернись|вернуться|возвращайся|戻って|돌아가)/iu
+const matchStop = new Set(['回到','切回','返回','继续','恢复','之前','刚才','前面','那个','这个','一个','任务','工作','话题','上一','上个','前一个','请用','帮我','麻烦','然后','最后','一下','进度','结果','读取','保存','验证','处理','问题',
+  'back','to','the','task','previous','last','earlier','resume','return','continue','please','go','with','and','from'])
+function matchTokens(text) {
+  const tokens = new Set()
+  for (const m of String(text).matchAll(/[a-zA-Z_][a-zA-Z0-9_.-]{1,60}/g)) {
+    const word = m[0].toLowerCase()
+    if (word.length >= 2 && !matchStop.has(word)) tokens.add(word)
+  }
+  for (const m of String(text).matchAll(/[\u3400-\u9fff]+/g)) {
+    const chunk = m[0]
+    for (let i = 0; i < chunk.length - 1; i++) {
+      const bigram = chunk.slice(i, i + 2)
+      if (!matchStop.has(bigram)) tokens.add(bigram)
+    }
+  }
+  return tokens
+}
+function taskMatchScore(input, entry) {
+  const tokens = matchTokens(input)
+  if (!tokens.size) return 0
+  const hay = [entry.brief, ...(entry.constraints ?? []),
+    ...(entry.plan ?? []).flatMap(item => [item.title, item.acceptance, ...(item.files ?? [])]),
+    ...(entry.files ?? [])].filter(Boolean).join(' ').toLowerCase()
+  let score = 0
+  for (const token of tokens) if (hay.includes(token)) score += token.length >= 3 ? 3 : 1
+  return score
+}
 function targetIndex(input,s) {
   if (returnTask.test(input)) return s.history.length-1
-  if (!/^(?:请|帮我)?(?:回到|切回|返回|继续|恢复|resume\b)/i.test(input)) return -1
+  if (!returnPrefix.test(input)) return -1
   const turn=/第\s*(\d+)\s*轮/.exec(input)
   if (turn) return s.history.findLastIndex(x=>x.task.turn===Number(turn[1]))
   if (s.task.files.some(f=>mentions(input,f))) return -1
   const candidates=s.history.filter(x=>x.task.files.some(f=>mentions(input,f)))
-  return candidates.length===1 ? s.history.indexOf(candidates[0]) : -1
+  if (candidates.length===1) return s.history.indexOf(candidates[0])
+  const focus=input.split(/[：:。！？!?；;\n]/)[0].slice(0,160)
+  const scored=s.history.map((item,index)=>({index,score:taskMatchScore(focus,item.task)})).filter(x=>x.score>0)
+    .sort((a,b)=>b.score-a.score)
+  if (scored.length>=1 && scored[0].score>=2 && (scored.length===1 || scored[0].score>scored[1].score)) return scored[0].index
+  return -1
 }
 function followUp(input,s) {
   input=input.replace(/^请问[，, ]*/,'')
-  if (/^(?:现在|接着|然后|再|顺便)?(?:请|帮我)?(?:修复|处理|检查|分析|优化|修改)(?:一下)?(?:另|其他|其它|新项目)/.test(input)) return false
+  if (/^(?:现在|接着|然后|再|顺便)?(?:请|帮我)?(?:修复|处理|检查|分析|优化|修改|corrige|arregla|réparer|behebe|corrigir|исправ|修正して|수정해)(?:一下)?(?:另|其他|其它|新项目|nuevo proyecto|otro módulo|nouveau projet|autre module|neues projekt|anderes modul|novo projeto|outro módulo|новый проект|другой модуль|新しいプロジェクト|別のモジュール|새 프로젝트|다른 모듈)/iu.test(input)) return false
   if (continues.test(input)) return true
   if (startsTask.test(input) || (!s.task.turn && !s.m.pending)) return false
   if (s.task.files.some(path=>mentions(input,path))) return true
-  if (/^(?:对比|比较|汇总|看看|检查|分析|总结)(?:一下|下)?[。？?！!]*$/.test(input)) return true
-  if (/^(?:现在|接着|然后|再|顺便)?(?:请|帮我)?(?:创建|写一|生成|设计|编写|新建|制作)/.test(input)) return false
+  if (shortReadIntent.test(input) || compareIntent.test(input) && input.length<40) return true
+  if (/^(?:现在|接着|然后|再|顺便)?(?:请|帮我)?(?:创建|写一|生成|设计|编写|新建|制作|crear|créer|erstelle|erstellen|criar|создай|作成|만들)/iu.test(input)) return false
   if (input.length>160) return false
-  if (/^(?:现在|目前|当前|刚才|刚刚|之前|上面|这些|这次|进展|进度|到哪了|还有|有没有|有什么|为什么|怎么|结果|完成了|做好了|改了|好了吗|哪一步|总结一下|对比一下|继续|接着|再试|复测|验证一下|status\b|what (?:did|changed|else)|how(?:'s| is) it going|any (?:issues|updates))/i.test(input)) return true
-  if (/[?？]$/.test(input) && /(?:任务|进度|工作|问题|改动|修改|测试|完成|结果|剩下|未验证|哪些文件|还有)/.test(input)) return true
-  return !!(s.m.pending || s.task.lastError) && /^(?:再|然后|顺便|测试|检查一下)/.test(input)
+  if (followUpStatus.test(input)) return true
+  if (/[?？]$/.test(input) && followUpQuestionTerms.test(input)) return true
+  return !!(s.m.pending || s.task.lastError) && followUpRetryPrefix.test(input)
 }
-const safeFile = path => typeof path==='string' && /^[\p{L}\p{N} ._()/:\\-]{1,180}$/u.test(path) && !/(?:\.env|token|secret|password|credential|private.key|api.key)/i.test(path)
-const safeReport = path => safeFile(path)&&typeof path==='string'&&!/^(?:[a-z]:|[/\\])/i.test(path)&&!path.split(/[\\/]/).includes('..')
 const userText = msg => msg?.role==='user' && msg.source?.kind==='user' ? msg.content?.find(x=>x.type==='text')?.text?.trim() : undefined
-const task = () => ({turn:0,messageId:'',files:[],outstanding:[],scope:'',done:[],lastError:'',check:'',reminded:false,plan:[],coverage:[]})
-const failedResult = r => !!(r.isError || r.value?.success===false || r.value?.timedOut || r.value?.aborted || r.value?.signal || (typeof r.value?.exitCode==='number' && r.value.exitCode!==0))
-
-function checkText(result) {
-  return (result.content??[]).map(x=>x.text||'').join('\n').replace(/\x1b\[[\d;]*m/g,'')
-}
-const incomplete=/\b(?:[1-9]\d* (?:skipped|ignored|todo|cancelled|canceled|deselected|filtered out|pending|xfailed)|(?:skipped|ignored|todo|cancelled|canceled|deselected|pending)[:= ]+[1-9]\d*|no tests? to run)\b/i
-function positiveLine(line) {
-  // Strip each known prefix once so long separator lines take linear time.
-  const body=line.replace(/^=+\s*/,'').replace(/^[ℹ#]\s*/,'').replace(/^tests?(?:\s*:)?\s+/i,'').replace(/^test result: ok\.\s*/i,'')
-  if (/^ok\s+\S+\s+(?:[\d.]+s|\(cached\))$/i.test(body)) return true
-  if (/^(?:failed:\s*0,\s*)?pass(?:ed)?[: ]+[1-9]\d*(?=$|[,; (]\s*(?:$|\d|skipped|failed|total|duration))/i.test(body)) return true
-  return /^(?:\d+ (?:skipped|ignored|deselected),\s*)*[1-9]\d* passed(?:$|[,;]|\s+(?:in\s+\d|\(\d|=|\|\s*\d))/i.test(body)
-}
-export function verification(exec,result) {
-  const cmd=exec.arguments?.command?.trim?.() ?? ''
-  const explicit=exec.name==='work_verify'
-  if (!explicit && (!['pwsh','bash'].includes(exec.name) || !validTestCommand(cmd))) return ''
-  const text=checkText(result)
-  if (failedResult(result) || /\b(?:[1-9]\d* (?:failed|errors?|failures?|cancelled|canceled)|(?:fail(?:ed|ures)?|errors?|exit code|cancelled|canceled)[:= ]+[1-9]\d*)\b|^[ \t]*(?:FAIL(?:ED)?\b(?![:= ]+0\b)|not ok\b)|\[(?:timed out|killed by signal)/im.test(text)) return 'failed'
-  if (result.value?.kind==='background' || result.value?.exitCode===null) return 'unknown'
-  const lines=text.split(/\r?\n/).map(line=>line.trim()).filter(line=>!/^test (?:suites?|files?):?/i.test(line))
-  const totals=lines.filter(x=>/^tests?\s*:/i.test(x))
-  const reports=totals.length ? totals : lines
-  if (reports.some(x=>/^(?:[ℹ#]\s*)?pass[: ]+0\b/i.test(x)) && !reports.some(x=>/^(?:[ℹ#]\s*)?pass[: ]+[1-9]\d*\b/i.test(x))) return 'unknown'
-  if (reports.some(positiveLine)) return 'passed'
-  if (explicit && result.value?.success===true && !/\b(?:no tests?|0 tests?|0 passed|tests?[: ]+0|skipped|ignored|pass[: ]+0)\b/i.test(text)) return 'passed'
-  return 'unknown'
-}
-
-// A human-readable module match is a coverage hint, not proof of line coverage.
-function markChecked(t,m,exec,result) {
-  if (incomplete.test(checkText(result))) { t.scope='partial'; return }
-  const cmd=exec.arguments?.command?.trim()??''
-  const args=cmd.replace(testCommandPattern,'').trim().replace(/^--test-isolation=none\s+/,'')
-  const full=exec.name==='work_verify' && exec.arguments?.scope==='full'
-  if (full) {
-    t.checked=[...new Set([...(t.checked??[]),...t.outstanding])].slice(-128)
-    m.pending=0
-    t.outstanding=[]
-    t.scope='suite'
-  } else {
-    t.scope=args?'partial':'unknown'
-    if (args && !/(?:^|\s)-|::|[\x22'*?]/.test(args)) {
-      const stem=x=>x.replaceAll('\\','/').split('/').at(-1).toLowerCase().replace(/\.[a-z0-9]+$/,'').replace(/^test[_-]/,'').replace(/[._-](?:test|spec)$/,'')
-      const folder=x=>x.replaceAll('\\','/').toLowerCase().split('/').slice(0,-1)
-        .filter(part=>!['.','src','test','tests','__tests__','spec','specs'].includes(part)).join('/')
-      const targets=args.split(/\s+/).filter(x=>/\.[a-z0-9]+$/i.test(x))
-      if(targets.length!==1 || !/(?:^|[/\\])test[_-]|[._-](?:test|spec)\.|_test\./i.test(targets[0]))return
-      for (const target of targets) {
-        const matches=[...new Set(t.outstanding.filter(path=>stem(path)===stem(target)))]
-        if (matches.length!==1 || folder(matches[0])!==folder(target)) continue
-        if(matches[0].split('.').at(-1)!==target.split('.').at(-1))continue
-        t.evidence=[...(t.evidence??[]).filter(e=>e.file!==matches[0]),{file:matches[0],test:target,edit:m.edits}].slice(-64)
-        if(!t.checked)t.checked=[]
-        t.checked=[...new Set([...t.checked,matches[0]])].slice(-128)
-        const before=t.outstanding.length
-        t.outstanding=t.outstanding.filter(path=>path!==matches[0])
-        m.pending=Math.max(0,m.pending-before+t.outstanding.length)
-      }
-    }
-  }
-  if (!m.pending) t.reminded=false
-}
-function markConfiguredCheck(t,m,exec,result) {
-  if(incomplete.test(checkText(result)))return
-  const command=exec.arguments?.command?.trim()
-  const planned=(t.plan??[]).filter(item=>item.test&&item.command===command&&item.files.length)
-  if(!planned.length)return
-  for(const item of planned)for(const file of item.files){
-    t.evidence=[...(t.evidence??[]).filter(e=>e.file!==file),{file,test:`plan:${item.key.slice(0,12)}`,edit:m.edits}].slice(-64)
-    t.checked=[...new Set([...(t.checked??[]),file])].slice(-128)
-  }
-  const files=new Set(planned.flatMap(item=>item.files))
-  const before=t.outstanding.length
-  t.outstanding=t.outstanding.filter(path=>!files.has(path))
-  m.pending=Math.max(0,m.pending-before+t.outstanding.length)
-  if(t.scope==='unknown')t.scope='configured'
-  if(!m.pending)t.reminded=false
-}
 function mode(s) {
   if (s.m.pending || s.task.lastError || s.task.check || s.context || s.task.files.length || s.task.done.some(x=>x!=='batch_read')) return 'tracked'
   return 'light'
 }
 function goal(agent,s) {
   if (s.goal) return s.goal
+  if (s.task.brief) return s.goal=s.task.brief
   if (!s.task.turn) return ''
   let turn=0, fallback
   for (const e of agent.session.snapshotEvents?.()??[]) {
@@ -147,56 +104,6 @@ function goal(agent,s) {
   if (fallback) return s.goal=fallback
   return `第 ${s.task.turn} 轮任务`
 }
-function taskKey(s) { return s.task.messageId || 'turn-'+s.task.turn }
-// Derive labels from session history. Never persist the original user request.
-const namedFiles=label=>label.match(/(?<![\w./\\:-])(?:[\w-]+\/)*[\w-]+\.(?:js|ts|jsx|tsx|cjs|mjs|vue|py|html|css|json|md|txt|go|rs|java|kt|cs|rb|php|yaml|yml|log)(?![\w./\\-])/gi)??[]
-export function auditPlan(text,plan=[]) {
-  if(!Array.isArray(plan)||!plan.length||!text)return []
-  const findings=[]
-  const planned=plan.map((item,index)=>({...item,id:index+1}))
-  const verification=item=>{
-    const text=`${item.title} ${item.acceptance}`
-    return !!(item.test||item.command||
-      /(?:运行|执行|确认|验证|检查|验收|run|execute|verify|check).*(?:测试|test|pytest|coverage|覆盖率)|(?:测试|test|coverage|覆盖率).*(?:通过|结果|报告|pass|report)/i.test(text))
-  }
-  const reporting=item=>/汇总|总结|报告|说明|summary|report/i.test(`${item.title} ${item.acceptance}`)
-  const mentions=planned.map(item=>[item.title,item.acceptance,item.command??'',...(item.files??[])].join(' ').toLowerCase()).join('\n')
-  for(const file of new Set(namedFiles(text)))if(!mentions.includes(file.toLowerCase()))findings.push({code:'missing-file',file,message:`原请求提到了 ${file}，计划没有对应文件或验证项`})
-  const asksTest=/测试|验证|\btests?\b|\btesting\b|pytest|coverage/i.test(text)
-  const hasTest=planned.some(verification)
-  if(asksTest&&!hasTest)findings.push({code:'missing-verification',message:'原请求要求验证，但计划没有验证步骤'})
-  const asksCoverage=/覆盖率|coverage/i.test(text)
-  const hasCoverage=planned.some(item=>item.coverageRequired)
-  if(asksCoverage&&!hasCoverage)findings.push({code:'missing-coverage',message:'原请求涉及覆盖率，但计划没有明确的逐文件覆盖率验收'})
-  const seen=new Set(),byId=new Map(planned.map(item=>[item.id,item]))
-  const ancestors=id=>{
-    const result=new Set(),stack=[...(byId.get(id)?.dependsOn??[])]
-    while(stack.length){
-      const parent=stack.pop()
-      if(result.has(parent)||!byId.has(parent))continue
-      result.add(parent);stack.push(...(byId.get(parent).dependsOn??[]))
-    }
-    return result
-  }
-  for(const item of planned){
-    const signature=`${(item.title??'').trim().toLowerCase()}|${(item.acceptance??'').trim().toLowerCase()}|${[...(item.files??[])].sort().join(',')}`
-    if(seen.has(signature))findings.push({code:'duplicate-item',item:item.id,message:`第 ${item.id} 项与前序任务标题、验收和文件相同`})
-    seen.add(signature)
-    if(!verification(item)&&!reporting(item)&&!(item.files??[]).length)findings.push({code:'missing-files',item:item.id,message:`第 ${item.id} 项既不是验证项也没有目标文件`})
-    if(verification(item)&&!item.test)findings.push({code:'verification-without-test-flag',item:item.id,message:`第 ${item.id} 项是验证步骤但没有标记 test:true`})
-    if(item.coverageRequired&&!verification(item))findings.push({code:'coverage-without-test',item:item.id,message:`第 ${item.id} 项要求覆盖率但不是验证项`})
-    if(/覆盖率|coverage/i.test(`${item.title} ${item.acceptance}`)&&!item.coverageRequired)findings.push({code:'coverage-not-structured',item:item.id,message:`第 ${item.id} 项提到覆盖率但没有设置 coverageRequired`})
-    if(verification(item)){
-      const files=new Set(item.files??[])
-      const related=planned.filter(other=>other.id<item.id&&!verification(other)&&!reporting(other)&&(!files.size||(other.files??[]).some(file=>files.has(file))))
-      const reachable=ancestors(item.id)
-      if(related.some(other=>!reachable.has(other.id)))findings.push({code:'verification-missing-dependency',item:item.id,message:`第 ${item.id} 个验证项没有依赖对应开发项`})
-    }
-    if(item.autoAccept&&(!item.test||!item.command||!item.coverageRequired||!Number.isFinite(Number(item.minimumCoverage))||
-      item.acceptance&&/界面|体验|文档|样式|语义|性能|视觉|易用/.test(item.acceptance)))findings.push({code:'unsafe-auto-accept',item:item.id,message:`第 ${item.id} 项不能完全由测试命令和覆盖率自动验收`})
-  }
-  return findings.slice(0,16)
-}
 function checklist(agent,s){
   const text=goal(agent,s),t=s.task
   if(!text)return []
@@ -207,18 +114,31 @@ function checklist(agent,s){
     const coverageComplete=files.length>0&&coverageRows.length===files.length
     const coverageMet=coverageComplete&&(item.minimumCoverage===undefined||coverageRows.every(row=>row.linePercent!==null&&row.linePercent>=item.minimumCoverage))
     const accepted=!!(item.acceptance&&record?.status==='accepted'&&files.length&&files.every(f=>t.checked?.includes(f)&&!t.outstanding.includes(f))&&(!item.coverageRequired||coverageMet))
-    return {id:i+1,label:item.title,acceptance:item.acceptance,command:item.command,autoAccept:!!item.autoAccept,coverageReport:item.coverageReport,dependsOn:item.dependsOn,status:accepted?'已核对并有测试记录':record?.status==='blocked'?'受阻':record?.status==='active'?'进行中':files.some(f=>t.outstanding.includes(f))?'已修改，待验证':item.coverageRequired&&!coverageMet?'覆盖率证据不足':'待核对',test:item.test,coverageRequired:item.coverageRequired,coverage:{status:item.coverageRequired?(coverageMet?'met':coverageComplete?'below-threshold':'not-measured'):coverageComplete?'measured':'not-requested',minimum:item.minimumCoverage,files:coverageRows},source:'plan',accepted,evidence:proof,files}
+    return {id:i+1,label:item.title,acceptance:item.acceptance,command:item.command,testReport:item.testReport,autoAccept:!!item.autoAccept,coverageReport:item.coverageReport,dependsOn:item.dependsOn,status:accepted?'已核对并有测试记录':record?.status==='blocked'?'受阻':record?.status==='active'?'进行中':files.some(f=>t.outstanding.includes(f))?'已修改，待验证':item.coverageRequired&&!coverageMet?'覆盖率证据不足':'待核对',test:item.test,coverageRequired:item.coverageRequired,coverage:{status:item.coverageRequired?(coverageMet?'met':coverageComplete?'below-threshold':'not-measured'):coverageComplete?'measured':'not-requested',minimum:item.minimumCoverage,files:coverageRows},source:'plan',accepted,evidence:proof,files}
   }).map((item,i,items)=>({...item,blockedBy:item.dependsOn.filter(id=>!items[id-1]?.accepted),ready:!item.accepted&&item.status!=='受阻'&&item.dependsOn.every(id=>items[id-1]?.accepted)}))
-  const normalized=text.replace(/[，,。；;]\s*(?:修复后|测试后)?\s*(?:直接|只需|仅需)?\s*(?:报告|说明|总结|告诉我|汇报)(?:修改|改动|结果|变更|情况)?[^，,。；;]*$/u,'')
-  const chunks=normalized.split(/(?:[、；;\n]|[，,。](?=\s*(?:完成|添加|增加|实现|检查|验证|执行|运行|修复|修改|优化|测试|更新))|(?=然后|接着|再完成)|并且|并(?=完成|测试|验证|修复|修改|运行|执行)|\band\b|以及|和(?=\s*[\w\u4e00-\u9fff]))/iu)
-    .map(x=>x.replace(/^[，,\s\d.）)]+/,'').trim()).filter(x=>x&&!/^(?:然后|接着)?(?:修复|修改|完成)?后?(?:请|直接|只需|仅需|只)?(?:报告|说明|总结|告诉我|汇报)(?:修改|改动|结果|变更|情况|即可|[。！])*$/u.test(x))
-  if(chunks.length<2 || !/修改|开发|完成|修复|实现|增加|优化|添加|测试|验证|implement|fix|update/i.test(text))return []
+  const normalized=text
+    .replace(/[，,。；;]\s*(?:修复后|测试后)?\s*(?:直接|只需|仅需)?\s*(?:报告|说明|总结|告诉我|汇报)(?:修改|改动|结果|变更|情况)?[^，,。；;]*$/u,'')
+    .replace(/(?:[,，。;；]\s*)?(?:and\s+)?(?:report|summarize|summarise|tell me|informe|resumen|rapport|bericht|relatório|отч[её]т|まとめ|요약)(?:\s+[\p{L}\d_-]+){0,8}[.!。！]?$/iu,'')
+  const actionWords='完成|添加|增加|实现|检查|验证|执行|运行|修复|修改|优化|测试|更新|complete|add|implement|check|verify|execute|run|fix|modify|update|optimi[sz]e|test|completar|añadir|agregar|implementar|verificar|ejecutar|corregir|modificar|actualizar|probar|terminer|ajouter|implémenter|vérifier|exécuter|corriger|modifier|mettre à jour|optimiser|tester|abschließen|hinzufügen|implementieren|prüfen|ausführen|korrigieren|ändern|aktualisieren|optimieren|testen|concluir|adicionar|executar|otimizar|testar|завершить|добавить|реализовать|проверить|выполнить|исправить|изменить|обновить|оптимизировать|тестировать|完了|追加|実装|確認|実行|修正|変更|更新|最適化|テスト|완료|추가|구현|확인|실행|수정|변경|업데이트|최적화|테스트'
+  const connector='(?<![\\p{L}\\p{N}_])(?:and|then|et|puis|und|dann|y|e|и|затем|そして|次に|그리고|및)(?![\\p{L}\\p{N}_])'
+  const chunks=normalized.split(new RegExp(`(?:[、；;\\n]|[,，。.](?=\\s*(?:${actionWords}))|(?=然后|接着|再完成)|并且|并(?=${actionWords})|以及|和(?=\\s*[\\w\\u4e00-\\u9fff])|${connector})`,'iu'))
+    .map(x=>x.replace(/^[，,\s\d.）)]+/,'').trim()).filter(x=>x&&!(reportingIntent.test(x)&&x.length<80)&&!/^(?:然后|接着)?(?:修复|修改|完成)?后?(?:请|直接|只需|仅需|只)?(?:报告|说明|总结|告诉我|汇报)(?:修改|改动|结果|变更|情况|即可|[。！])*$/u.test(x))
+  if(chunks.length<2 || (!codeChangeIntent.test(text)&&!testIntent.test(text)))return []
   const evidence=[...new Set([...t.files,...t.outstanding,...(t.checked??[])])]
-  const labels=new Map([['登录','login'],['注册','register'],['找回密码','reset'],['首页','home']])
+  const labels=new Map([
+    ['登录','login'],['注册','register'],['找回密码','reset'],['首页','home'],
+    ['iniciar sesión','login'],['registro','register'],['restablecer','reset'],['inicio','home'],
+    ['connexion','login'],['inscription','register'],['réinitialiser','reset'],['accueil','home'],
+    ['anmeldung','login'],['registrierung','register'],['zurücksetzen','reset'],['startseite','home'],
+    ['entrar','login'],['cadastro','register'],['redefinir','reset'],['início','home'],
+    ['вход','login'],['регистрац','register'],['сброс','reset'],['главн','home'],
+    ['ログイン','login'],['登録','register'],['リセット','reset'],['ホーム','home'],
+    ['로그인','login'],['회원가입','register'],['재설정','reset'],['홈','home']
+  ])
   const items=chunks.slice(0,32).map((label,i)=>{
-    const test=/测试|验证|验收|\btest\b/i.test(label) && !/\.(?:test|spec)\./i.test(label)
-    const explicit=[...label.matchAll(/(?:依赖|完成第|after\s+)\s*(\d+)/gi)].map(m=>Number(m[1])).filter(n=>n>0&&n<=i)
-    const dependsOn=explicit.length?explicit:test||/^(?:然后|接着|再完成)/.test(label)?Array.from({length:i},(_,j)=>j+1):[]
+    const test=testLabelIntent.test(label) && !/\.(?:test|spec)\./i.test(label)
+    const explicit=[...label.matchAll(/(?:依赖|完成第|after\s+|depende de|après|nach|após|после|依存|후)\s*(\d+)/gi)].map(m=>Number(m[1])).filter(n=>n>0&&n<=i)
+    const dependsOn=explicit.length?explicit:test||/^(?:然后|接着|再完成|then|puis|dann|luego|depois|затем|そして|次に|그리고)/i.test(label)?Array.from({length:i},(_,j)=>j+1):[]
     const files=evidence.filter(f=>mentions(label,f))
     const related=evidence.filter(f=>[...labels].some(([k,v])=>label.includes(k)&&f.toLowerCase().includes(v)))
     const status=test?(t.check==='failed'?'失败':t.check==='passed'?(s.m.pending||t.scope!=='suite'?'通过，范围待核对':'套件通过'):'待执行'):
@@ -247,131 +167,7 @@ function summary(agent,s) {
   const items=checklist(agent,s)
   const open=items.filter(x=>x.ready).map(x=>x.id)
   const next=t.lastError ? '检查失败原因，调整后复测' : m.pending ? '核对修改并运行相关测试' : open.length ? '核对验收项 '+open.join('、') : '对照原任务核对剩余事项'
-  return '[dsh-flow] 历史任务记录，仅供参考，以当前请求为准。'+JSON.stringify({目标:goal(agent,s).slice(0,600),已成功操作:t.done,修改文件:t.files,待验证次数:m.pending,待验证文件:[...new Set(t.outstanding)].slice(-8),测试范围:t.scope,最近测试:t.check,近期失败:t.lastError,建议下一步:next,验收清单:items})
-}
-function hydrate(s,data) {
-  for (const key of Object.keys(s.m)) if (Number.isSafeInteger(data[key]) && data[key]>=0) s.m[key]=data[key]
-  const t=data.task??{}
-  if (Number.isSafeInteger(t.turn)) s.task.turn=t.turn
-  if (/^[a-z0-9-]{1,80}$/i.test(t.messageId||'')) s.task.messageId=t.messageId
-  if (typeof t.failedOp==='string' && /^[a-f0-9]{64}$/.test(t.failedOp)) s.task.failedOp=t.failedOp
-  if (Array.isArray(t.outstanding)) s.task.outstanding=t.outstanding.filter(safeFile).slice(-128)
-  if(Array.isArray(t.items))s.task.items=t.items.filter(r=>/^[a-f0-9]{64}$/.test(r?.key)&&['accepted','blocked','active'].includes(r.status)&&Array.isArray(r.files)&&r.files.every(safeFile)&&(r.status!=='accepted'||r.files.length)).slice(-32).map(({key,status,files})=>({key,status,files:files.slice(0,8)}))
-  if(Array.isArray(t.plan))s.task.plan=t.plan.filter(item=>typeof item?.title==='string'&&item.title.length>0&&item.title.length<=140&&typeof item.acceptance==='string'&&item.acceptance.length>0&&item.acceptance.length<=300&&Array.isArray(item.dependsOn)&&item.dependsOn.every(id=>Number.isSafeInteger(id)&&id>0)&&Array.isArray(item.files)&&item.files.every(safeFile)&&(item.command===undefined||validTestCommand(item.command))&&(item.coverageReport===undefined||safeReport(item.coverageReport))).slice(0,32).map((item,index)=>({key:digest([index+1,item.title].join('|')),title:item.title,acceptance:item.acceptance,dependsOn:[...new Set(item.dependsOn)].slice(0,32),files:[...new Set(item.files)].slice(0,8),test:!!item.test,command:item.command,autoAccept:!!item.autoAccept,coverageReport:item.coverageReport,coverageRequired:!!item.coverageRequired,minimumCoverage:Number.isFinite(item.minimumCoverage)?Number(item.minimumCoverage):undefined}))
-  if(Array.isArray(t.coverage))s.task.coverage=t.coverage.filter(row=>safeFile(row?.file)&&Number.isFinite(row?.linePercent)).slice(-128).map(row=>({file:row.file,linePercent:Number(row.linePercent),branchPercent:Number.isFinite(row.branchPercent)?Number(row.branchPercent):null,functionPercent:Number.isFinite(row.functionPercent)?Number(row.functionPercent):null,format:typeof row.format==='string'?row.format.slice(0,32):'unknown'}))
-  if(Array.isArray(t.evidence))s.task.evidence=t.evidence.filter(e=>safeFile(e?.file)&&safeFile(e?.test)&&Number.isSafeInteger(e.edit)).slice(-64).map(({file,test,edit})=>({file,test,edit}))
-  if(t.audit&&Array.isArray(t.audit.gaps))s.task.audit={gaps:t.audit.gaps.filter(Number.isSafeInteger).slice(0,32),checks:Number(t.audit.checks)||0,pending:Number(t.audit.pending)||0}
-  if(Array.isArray(t.checked))s.task.checked=t.checked.filter(safeFile).slice(-128)
-  if (['partial','suite','unknown','configured'].includes(t.scope)) s.task.scope=t.scope
-  if (Array.isArray(t.done)) s.task.done=t.done.filter(x=>typeof x==='string' && /^[\w.-]{1,64}$/.test(x)).slice(-6)
-  if (Array.isArray(t.files)) s.task.files=t.files.filter(safeFile).slice(-8)
-  if (['failed','unknown','passed'].includes(t.check)) s.task.check=t.check
-  if (/^[\w.-]{1,64}$/.test(t.lastError||'')) s.task.lastError=t.lastError
-  s.task.reminded=!!s.m.pending && (t.reminded??s.m.reminders>0)
-  s.resume=!!(s.task.turn || s.m.calls || s.m.batches)
-}
-function emptyState() {
-  return {m:initial(),task:task(),history:[],goal:'',context:false,resume:false,dirty:false,
-    seen:new Map(),queries:0,stepReads:0,key:null,lastSaved:null,recovered:false}
-}
-function archive(s) {
-  if (!s.task.turn && !s.m.pending) return
-  s.history=[...s.history.filter(x=>taskKey(x)!==taskKey(s)),{task:s.task,pending:s.m.pending}].slice(-12)
-}
-function activate(s,entry) {
-  s.task=entry?.task??task()
-  s.m.pending=entry?.pending??0
-  s.goal=''
-  s.context=false
-  s.resume=!!entry
-  s.seen.clear()
-  s.window=[]
-  s.key=null
-  s.queries=0
-  s.dirty=true
-}
-// Serialize disk transactions across DSH processes. Never hold the lock while a tool runs.
-export async function locked(path,fn) {
-  const lock=path+'.lock'
-  for(let n=0;;n++) {
-    try {await writeFile(lock,String(process.pid),{flag:'wx',mode:0o600});break}
-    catch(err) {
-      if (!['EEXIST','EPERM','EBUSY'].includes(err.code) || n>=120) throw err
-      if (n%20===0) {
-        try {
-          const info=await stat(lock)
-          if (Date.now()-info.mtimeMs>30000) {
-            const owner=Number(await readFile(lock,'utf8'))
-            let stale=!Number.isInteger(owner) || owner<1 || owner>2147483647
-            if (!stale) try { process.kill(owner,0) } catch (e) { stale=e.code==='ESRCH' }
-            if (stale && (await stat(lock)).mtimeMs===info.mtimeMs) await rm(lock,{force:true})
-          }
-        } catch { /* Another instance released it. */ }
-      }
-      await delay(10+n%7)
-    }
-  }
-  try {return await fn()} finally {await rm(lock,{force:true})}
-}
-async function restore(s,path) {
-  for (const file of [path,path+'.bak']) {
-    try {
-      const raw=await readFile(file,'utf8')
-      const data=JSON.parse(raw)
-      if (!Number.isSafeInteger(data?.calls) || data.calls<0) throw Error('Invalid checkpoint')
-      if (raw===s.lastSaved && file===path) return
-      const prior=s.lastSaved ? JSON.parse(s.lastSaved) : {}
-      const fresh=emptyState()
-      hydrate(fresh,data)
-      if (Array.isArray(data.history)) for (const entry of data.history.slice(-12)) {
-        if (!entry?.task) continue
-        const slot=emptyState()
-        hydrate(slot,entry)
-        fresh.history.push({task:slot.task,pending:slot.m.pending})
-      }
-      // Only buffered statistics can still be dirty here. Task transitions are committed immediately.
-      if (s.dirty && !s.recovered) {
-        for (const k of Object.keys(fresh.m)) if (k!=='pending') fresh.m[k]+=Math.max(0,s.m[k]-(prior[k]??0))
-        fresh.dirty=true
-      }
-      if (s.lastSaved && taskKey(fresh)===taskKey(s)) {
-        fresh.context=s.context
-        fresh.goal=s.goal
-        fresh.resume=s.resume
-      }
-      Object.assign(s,fresh)
-      s.lastSaved=raw
-      s.recovered=file!==path
-      if (s.recovered) s.dirty=true
-      return
-    } catch (err) {
-      if (err.code!=='ENOENT') console.warn('[dsh-flow] 无法加载进度，尝试备用检查点。')
-    }
-  }
-  // A different instance cleared the checkpoint. Discard buffered state from before that clear.
-  if (s.lastSaved) Object.assign(s,emptyState())
-}
-async function save(s,path,dir) {
-  if (!s.dirty) return
-  const tmp=path+'.'+randomUUID()+'.tmp'
-  try {
-    await mkdir(dir,{recursive:true})
-    const raw=JSON.stringify({...s.m,task:s.task,history:s.history,savedAt:new Date().toISOString()})
-    if (s.lastSaved && !s.recovered) {
-      await writeFile(tmp,s.lastSaved,{flag:'wx',mode:0o600})
-      await rename(tmp,path+'.bak')
-    }
-    await writeFile(tmp,raw,{flag:'wx',mode:0o600})
-    await rename(tmp,path)
-    s.lastSaved=raw
-    s.recovered=false
-    s.dirty=false
-    s.saveError=false
-  } catch {
-    if (!s.saveError) console.warn('[dsh-flow] 自动进度写入失败，将在下一次保存时重试。')
-    s.saveError=true
-    await rm(tmp,{force:true}).catch(()=>{})
-  }
+  return '[dsh-flow] 历史任务记录，仅供参考，以当前请求为准。'+JSON.stringify({目标:goal(agent,s).slice(0,600),已成功操作:t.done,修改文件:t.files,...(t.constraints?.length?{关键约束:t.constraints}:{}),待验证次数:m.pending,待验证文件:[...new Set(t.outstanding)].slice(-8),测试范围:t.scope,最近测试:t.check,近期失败:t.lastError,建议下一步:next,验收清单:items})
 }
 export function tracker(dir = join(homedir(),'.dsh','plugin-data','dsh-flow')) {
   const sessions=new Map()
@@ -392,7 +188,11 @@ export function tracker(dir = join(homedir(),'.dsh','plugin-data','dsh-flow')) {
       if (immediate || !s.dirty) {
         clearTimeout(s.timer)
         s.timer=null
-        if (immediate) await save(s,path,dir)
+        if (immediate) {
+          const wasDirty=s.dirty
+          await save(s,path,dir)
+          if (wasDirty && !s.saveError) await saveSharedProgress(agent,dir,s).catch(()=>{})
+        }
       } else if (!s.timer) {
         s.timer=setTimeout(()=>withState(agent,flushOnly,true).catch(()=>{}),180)
       }
@@ -404,6 +204,7 @@ export function tracker(dir = join(homedir(),'.dsh','plugin-data','dsh-flow')) {
       await mkdir(dir,{recursive:true})
       return locked(path,async()=>{
         await restore(s,path)
+        if(!s.task.turn&&!s.m.calls&&!s.m.batches&&!s.m.edits&&!s.task.brief)await hydrateSharedProgress(s,agent,dir).catch(()=>{})
         s.loaded=true
         return run()
       })
@@ -418,15 +219,19 @@ export function tracker(dir = join(homedir(),'.dsh','plugin-data','dsh-flow')) {
     dir,
     resumePaths:agent=>{
       const s=sessions.get(sessionId(agent))
-      if(!s||/不读|不要|禁止|不许|不看|仅|只读|只看|无需|别读|勿|without|only|never|don't/i.test(goal(agent,s)))return []
+      if(!s||restrictedIntent.test(goal(agent,s)))return []
       const next=checklist(agent,s).find(x=>x.ready&&!x.test)
       return next ? [...new Set([...next.files,...namedFiles(next.label)])].slice(0,3) : []
     },
     manual:(agent,fn)=>withState(agent,async s=>{
       if (!s.lastSaved && s.task.turn) s.dirty=true
-      return fn(taskKey(s))
+      return fn(taskKey(s),{taskBrief:s.task.brief})
     },true),
-    flush:agent=>withState(agent,flushOnly,true),
+    flush:async agent=>{
+      const result=await withState(agent,flushOnly,true)
+      await flushAnchorCache(agent).catch(()=>{})
+      return result
+    },
     binding:agent=>{
       const s=sessions.get(sessionId(agent))
       return s ? {key:s.task.turn ? taskKey(s) : undefined,edits:s.m.edits} : undefined
@@ -453,6 +258,8 @@ export function tracker(dir = join(homedir(),'.dsh','plugin-data','dsh-flow')) {
           s.task.turn=event.turn||0
           if (/^[a-z0-9-]{1,80}$/i.test(msg.id||'')) s.task.messageId=msg.id
           s.goal=input.slice(0,4096)
+          s.task.brief=deriveTaskBrief(input)
+          s.task.constraints=deriveTaskConstraints(input)
           // For a fresh question with no tool activity, DSH history is already sufficient.
           if (!s.lastSaved && !s.history.length && !s.m.calls && !s.m.batches) s.dirty=false
         }
@@ -462,19 +269,25 @@ export function tracker(dir = join(homedir(),'.dsh','plugin-data','dsh-flow')) {
         s.context=!!checklist(event.agent,s).length
         if (mode(s)==='light' && index<0 && !continues.test(input) && !s.task.done.length && !s.m.calls) return decision
         let text=summary(event.agent,s)
+        let hasNote=false
         try {
-          const saved=JSON.parse(await readFile(join(dir,digest(sessionId(event.agent))+'.json'),'utf8'))
-          const note=saved.notes?.find(x=>x.taskId===taskKey(s))?.note ?? (saved.taskId===taskKey(s) ? saved.note : undefined)
-          if (typeof note==='string') text+='\n已保存备注 '+JSON.stringify(note.slice(0,1500))
+          const note=await loadNote(event.agent,dir,taskKey(s),{taskBrief:s.task.brief})
+          if (note && typeof note.note==='string') { text+='\n已保存备注 '+JSON.stringify(note.note.slice(0,1500)); hasNote=true }
         } catch { /* Manual notes are optional. */ }
-        return {...decision,messages:decision.messages.map(x=>x===msg ? {...x,content:[...x.content,{type:'text',text}]} : x)}
+        const summaryLine=index>=0
+          ? `已恢复历史任务进度${hasNote?'与备注':''}`
+          : '已注入任务进度摘要'
+        return {...decision,messages:[...decision.messages,contextMessage(text,summaryLine)]}
       },decision.messages.some(x=>userText(x)))
     },
     clear:agent=>withState(agent,async(s,path)=>{
       await rm(path+'.bak',{force:true})
       await rm(path,{force:true})
       await rm(path.replace(/\.auto\.json$/,'.json'),{force:true})
+      await clearSharedProgress(agent,dir).catch(()=>{})
+      await clearAnchorCache(agent,dir).catch(()=>{})
       Object.assign(s,emptyState())
+      s.loaded=true
     },true),
     item:(agent,id,status,files=[])=>withState(agent,s=>{
       const entry=checklist(agent,s).find(x=>x.id===id)
@@ -506,19 +319,23 @@ export function tracker(dir = join(homedir(),'.dsh','plugin-data','dsh-flow')) {
         const coverageRequired=!!item.coverageRequired
         if(coverageRequired&&!item.test)throw Error('覆盖率要求必须关联测试子任务。')
         if(item.command!==undefined&&(!item.test||!validTestCommand(item.command)))throw Error('验证命令必须是受支持的测试运行器且不能包含 shell 控制符。')
+        if(item.testReport!==undefined&&(!item.test||!safeReport(item.testReport)))throw Error('测试结果报告必须是测试子任务关联的工作区内相对路径。')
         if(item.autoAccept&&(!item.test||!item.command||!item.coverageRequired||!Number.isFinite(Number(item.minimumCoverage))))throw Error('自动验收只适用于显式测试命令和明确最低覆盖率的验收。')
         if(item.coverageReport!==undefined&&!safeReport(item.coverageReport))throw Error('覆盖率报告必须是工作区内的相对路径。')
         const minimumCoverage=coverageRequired?Number(item.minimumCoverage):undefined
         if(coverageRequired&&(!Number.isFinite(minimumCoverage)||minimumCoverage<0||minimumCoverage>100))throw Error('覆盖率要求必须是 0–100 的数字。')
         const coverageReport=typeof item.coverageReport==='string'?posix.normalize(item.coverageReport.replaceAll('\\','/')):undefined
-        return {key:digest([index+1,item.title.trim()].join('|')),title:item.title.trim(),acceptance:item.acceptance.trim(),dependsOn,files,test:!!item.test,command:item.command,autoAccept:!!item.autoAccept,coverageReport,coverageRequired,minimumCoverage}
+        const testReport=typeof item.testReport==='string'?posix.normalize(item.testReport.replaceAll('\\','/')):undefined
+        return {key:digest([index+1,item.title.trim()].join('|')),title:item.title.trim(),acceptance:item.acceptance.trim(),dependsOn,files,test:!!item.test,command:item.command,testReport,autoAccept:!!item.autoAccept,coverageReport,coverageRequired,minimumCoverage}
       })
       s.task.plan=plan;s.task.items=[];s.dirty=true;s.context=true
       return JSON.stringify(checklist(agent,s))
     },true),
     measure:(agent,metrics)=>withState(agent,s=>{
       if(!s.lastSaved&&!s.dirty)return
-      for(const k of ['prefetchTurns','prefetchFiles','prefetchRereads','prefetchUnobserved','modelSteps','modelTokens'])if(Number.isSafeInteger(metrics[k])&&metrics[k]>0)s.m[k]+=metrics[k]
+      for(const k of ['prefetchTurns','prefetchFiles','prefetchRereads','prefetchUnobserved','modelSteps','modelTokens',
+        'providerInputTokens','providerOutputTokens','providerCacheReadTokens','providerCacheWriteTokens',
+        'meteredContextTokens','meteredProviderTurns'])if(Number.isSafeInteger(metrics[k])&&metrics[k]>0)s.m[k]+=metrics[k]
       s.dirty=true
     },true),
     coverage:(agent,text)=>withState(agent,s=>{
@@ -539,7 +356,18 @@ export function tracker(dir = join(homedir(),'.dsh','plugin-data','dsh-flow')) {
     stats:agent=>withState(agent,s=>({...s.m,mode:mode(s),checklist:checklist(agent,s),archivedTasks:s.history.length,task:structuredClone(s.task),saveError:!!s.saveError,
       policy:{concurrency:s.policyConcurrency??null,latencyMs:Math.round(s.latency??0),costMs:Math.round(s.cost??0)},
       analyzers:s.analyzerStatus?Object.fromEntries(s.analyzerStatus):{},
-      estimatedTokensRemoved:Math.floor((s.m.charsRemoved+s.m.batchCharsRemoved)/4),
+      charsRemoved:s.m.charsRemoved+s.m.batchCharsRemoved,
+      tokensRemoved:s.m.tokensRemoved+s.m.batchTokensRemoved,
+      tokenMeasurement:s.m.tokenMeasured>0?'host-token-meter':'unavailable',
+      providerUsage:{
+        inputTokens:s.m.providerInputTokens,
+        outputTokens:s.m.providerOutputTokens,
+        cacheReadTokens:s.m.providerCacheReadTokens,
+        cacheWriteTokens:s.m.providerCacheWriteTokens,
+        totalTokens:s.m.modelTokens,
+      },
+      meteredContextTokens:s.m.meteredContextTokens,
+      meteredProviderTurns:s.m.meteredProviderTurns,
       failureRate:s.m.calls?s.m.failures/s.m.calls:0,repeatRate:s.m.calls?s.m.repeats/s.m.calls:0,
       prefetchRereadRate:s.m.prefetchFiles?s.m.prefetchRereads/s.m.prefetchFiles:0,
       prefetchUnobservedRate:s.m.prefetchFiles?s.m.prefetchUnobserved/s.m.prefetchFiles:0,
@@ -556,12 +384,14 @@ export function tracker(dir = join(homedir(),'.dsh','plugin-data','dsh-flow')) {
       m.batchMs+=report.elapsedMs
       m.batchReads+=report.results.length+report.retries-(report.merged||0)
       m.batchCharsRemoved+=report.charsRemoved||0
+      m.batchTokensRemoved+=report.tokensRemoved||0
+      if(report.tokenMeasurement==='host-token-meter'&&(report.tokensRemoved||0)>0)m.tokenMeasured++
       m.skippedReads+=report.duplicatesSkipped
       m.batchFailures+=report.results.filter(x=>!x.ok).length
       if (report.results.some(x=>x.ok)) s.task.done=[...s.task.done.filter(x=>x!=='batch_read'),'batch_read'].slice(-6)
       s.dirty=true
     },true),
-    record(exec,result,canHint,removed,elapsed,reused=false,binding,hit=false) {
+    record(exec,result,canHint,removed,elapsed,reused=false,binding,hit=false,tokensRemoved=0,tokenMeasurement='') {
       const name=exec.name
       let failed=failedResult(result)
       if (name==='flow_read' && !failed) {
@@ -593,6 +423,10 @@ export function tracker(dir = join(homedir(),'.dsh','plugin-data','dsh-flow')) {
           if (Number.isFinite(elapsed)) {m.timedCalls++;m.toolMs+=Math.round(elapsed)}
           if (failed) m.failures++
           m.charsRemoved+=removed||0
+          if(Number.isSafeInteger(tokensRemoved)&&tokensRemoved>0){
+            m.tokensRemoved+=tokensRemoved
+            if(tokenMeasurement==='host-token-meter')m.tokenMeasured++
+          }
           if (reused) m.reused++
           if(hit)m.predictionRereads++
           const operation=digest(JSON.stringify([name,exec.arguments?.command ?? exec.arguments]))
