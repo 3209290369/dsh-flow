@@ -152,23 +152,46 @@ export function createHostPatchHandler(options={}){
 
 export function registerHostPatchControl(ctx){
   let attached=false
+  let stopped=false
+  let unregister
+  const remove=()=>{
+    if(typeof unregister!=='function')return
+    const dispose=unregister
+    unregister=undefined
+    try{dispose()}catch{}
+  }
   const attach=scope=>{
-    if(attached)return
+    if(attached||stopped)return
     let server
     try{server=scope?.webServer}catch{}
     if(!server){try{server=scope&&typeof scope.get==='function'?scope.get('webServer'):undefined}catch{}}
     if(typeof server?.register!=='function')return
+    const register=()=>{
+      const dispose=server.register({kind:'exact',path:HOST_PATCH_ROUTE,handler:createHostPatchHandler()})
+      const cleanup=typeof dispose==='function'?dispose:()=>{try{dispose?.dispose?.()}catch{}}
+      let done=false
+      const off=()=>{
+        if(done)return
+        done=true
+        try{cleanup()}catch{}
+      }
+      unregister=off
+      return off
+    }
     attached=true
-    const register=()=>server.register({kind:'exact',path:HOST_PATCH_ROUTE,handler:createHostPatchHandler()})
     try{
       if(typeof scope.effect==='function'){scope.effect(register,'dsh-flow: host patch control');return}
+    }catch{}
+    try{
+      if(typeof ctx?.effect==='function'){ctx.effect(register,'dsh-flow: host patch control');return}
     }catch{}
     register()
   }
   // Cordis inject waits until the optional webServer service is available.
   // Strict test contexts may not expose ctx.inject; fall back to ctx.get().
   try{
-    if(ctx&&typeof ctx.inject==='function'){ctx.inject(['webServer'],attach);return}
+    if(ctx&&typeof ctx.inject==='function'){ctx.inject(['webServer'],attach);return ()=>{stopped=true;remove()}}
   }catch{}
   attach(ctx)
+  return ()=>{stopped=true;remove()}
 }

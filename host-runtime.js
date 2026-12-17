@@ -168,6 +168,16 @@ export function modelConcurrencyStats(){
   return {limit:modelLimit(),active:modelActive,queued:modelQueue.length}
 }
 
+/** Unblock parked model requests and clear per-process runtime state on dispose. */
+export function releaseModelConcurrency(){
+  for(const entry of modelQueue.splice(0)){
+    try{entry.cleanup?.();entry.grant()}catch{}
+  }
+  modelActive=0
+  continuationSeq=0
+  seenCursorsByAgent=new WeakMap()
+}
+
 /** Register live model-call limiting; returns a disposer (for tests). */
 export function registerLiveModelLimit(ctx){
   if(typeof ctx?.on!=='function')return ()=>{}
@@ -193,12 +203,15 @@ export function registerLiveModelLimit(ctx){
     })()
   }
   const dispose=ctx.on('llm/stream',handler)
-  return ()=>{if(typeof dispose==='function')dispose()}
+  let stopped=false
+  return ()=>{
+    if(stopped)return
+    stopped=true
+    try{if(typeof dispose==='function')dispose()}catch{}
+    releaseModelConcurrency()
+  }
 }
 
 export function resetHostRuntimeForTests(){
-  continuationSeq=0
-  seenCursorsByAgent=new WeakMap()
-  modelActive=0
-  modelQueue.length=0
+  releaseModelConcurrency()
 }

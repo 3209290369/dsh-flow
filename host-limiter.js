@@ -19,7 +19,7 @@ let active=0
 let highWater=0
 let sequence=0
 const orchestrators=new Set(['flow_read','flow_read_next','flow_progress'])
-const held=new WeakSet()
+let held=new WeakSet()
 
 export function hostConcurrencyLimit(){return limit}
 
@@ -90,12 +90,31 @@ export function acquireHostSlot(signal){
 }
 
 export function registerHostConcurrency(ctx){
-  if(typeof ctx?.on!=='function')return
-  ctx.on('tools/execute',async(exec,next)=>{
+  if(typeof ctx?.on!=='function')return ()=>{}
+  const off=ctx.on('tools/execute',async(exec,next)=>{
     if(!exec||exec.parent!==undefined||orchestrators.has(exec.name)||held.has(exec))return next()
     const release=await acquireHostSlot(exec.signal)
     held.add(exec)
     try{return await next()}
     finally{held.delete(exec);release()}
   })
+  let stopped=false
+  return ()=>{
+    if(stopped)return
+    stopped=true
+    try{if(typeof off==='function')off()}catch{}
+    // Pending tool calls were only waiting for the plugin's slot; let them run
+    // instead of stranding them after the plugin is disabled.
+    for(const entry of queue.splice(0)){
+      try{
+        entry.cleanup?.()
+        active++
+        entry.resolve(makeRelease())
+      }catch{}
+    }
+    active=0
+    highWater=0
+    sequence=0
+    held=new WeakSet()
+  }
 }

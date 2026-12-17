@@ -24,7 +24,7 @@ import { loadBuildManifests, matchBuildRoutes, clearBuildManifestCache } from '.
 import { configureHostConcurrency, hostConcurrencyLimit, registerHostConcurrency } from './host-limiter.js'
 import { HOST_STREAM_BRIDGE_KEY, hostStreamingAvailable, publishHostStreamItem } from './host-stream.js'
 import { acquireModelSlot, modelConcurrencyStats, registerLiveModelLimit, resetHostRuntimeForTests, runtimeContinuationContexts } from './host-runtime.js'
-import { createHostPatchHandler, HOST_PATCH_ROUTE } from './host-patch-control.js'
+import { createHostPatchHandler, registerHostPatchControl, HOST_PATCH_ROUTE } from './host-patch-control.js'
 
 test('覆盖率只从逐文件机器或报告表中提取，不把全项目摘要映射到目标文件',()=>{
  const lcov=[
@@ -2733,4 +2733,128 @@ test('默认渐进读取无需宿主补丁即可单次流式收齐并直接发�
  }finally{
   if(old===undefined)delete globalThis[HOST_STREAM_BRIDGE_KEY];else globalThis[HOST_STREAM_BRIDGE_KEY]=old
  }
+})
+
+test('停用插件时显式释放模型与工具并发、路由及后续步骤回调',async()=>{
+ const oldLimit=process.env.DSH_FLOW_MAX_MODEL_CONCURRENCY
+ process.env.DSH_FLOW_MAX_MODEL_CONCURRENCY='2'
+ resetHostRuntimeForTests()
+ const listeners={},disposers=[],routes=new Map()
+ const server={register(route){routes.set(route.path,route);const off=()=>routes.delete(route.path);return off}}
+ const ctx={
+  tools:{register(){}},
+  systemPrompt:{section(){},context(){}},
+  on(name,fn){listeners[name]=fn;const off=()=>{if(listeners[name]===fn)delete listeners[name]};disposers.push(off);return off},
+  effect(fn){const dispose=fn();disposers.push(dispose);return dispose},
+  inject(_deps,attach){attach({webServer:server})}
+ }
+ try{
+  apply(ctx)
+  assert.equal(routes.has(HOST_PATCH_ROUTE),true)
+  const preStep=listeners['agent/pre-step']
+  assert.equal(typeof preStep,'function')
+  // Simulate Cordis fiber disposal in reverse effect order.
+  const disposeAll=()=>{for(const dispose of disposers.splice(0).reverse())dispose?.()}
+  disposeAll()
+  assert.equal(routes.has(HOST_PATCH_ROUTE),false)
+  for(const name of ['llm/stream','tools/execute','tools/pre-execute','tools/post-execute','agent/pre-step','agent/turn-stopping']){
+   assert.equal(listeners[name],undefined,name)
+  }
+  // A handler already captured before unload must not inject tracking after dispose.
+  const event={agent:{session:{header:{id:'s1',cwd:'C:/tmp'},snapshotEvents:()=>[]}},step:1,turn:1,messages:[]}
+  const decision={kind:'enter',messages:[]}
+  assert.equal(await preStep(event,async()=>decision),decision)
+ }finally{
+  resetHostRuntimeForTests()
+  if(oldLimit===undefined)delete process.env.DSH_FLOW_MAX_MODEL_CONCURRENCY
+  else process.env.DSH_FLOW_MAX_MODEL_CONCURRENCY=oldLimit
+ }
+})
+
+test('停用插件立即恢复解释器追踪环境变量并释放未完成的 shell 追踪',async()=>{
+ const keys=['NODE_OPTIONS','DSH_FLOW_TRACE_BASE','DSH_FLOW_TRACE_ROOT','PYTHONPATH','RUBYLIB','RUBYOPT','PHP_INI_SCAN_DIR']
+ const saved=Object.fromEntries(keys.map(key=>[key,process.env[key]]))
+ const oldLimit=process.env.DSH_FLOW_MAX_MODEL_CONCURRENCY
+ process.env.DSH_FLOW_MAX_MODEL_CONCURRENCY='2'
+ resetHostRuntimeForTests()
+ const dir=mkdtempSync(join(tmpdir(),'dsh-flow-dispose-'))
+ const hooks={}
+ const ctx={tools:{register(){}},systemPrompt:{section(){},context(){}},on(name,fn){hooks[name]=fn}}
+ const journal={dir,binding(){return null},context(){return ''}}
+ const stop=install(ctx,journal)
+ try{
+  const exec={name:'pwsh',callId:'trace-1',agent:{session:{header:{cwd:dir}}}}
+  await hooks['tools/pre-execute'](exec,async()=>({kind:'allow'}))
+  assert.match(process.env.NODE_OPTIONS??'',/runtime-trace-hook\.mjs/)
+  assert.equal(process.env.DSH_FLOW_TRACE_ROOT,dir)
+  stop()
+  for(const key of keys) assert.equal(process.env[key],saved[key],key)
+ }finally{
+  stop()
+  resetHostRuntimeForTests()
+  if(oldLimit===undefined)delete process.env.DSH_FLOW_MAX_MODEL_CONCURRENCY
+  else process.env.DSH_FLOW_MAX_MODEL_CONCURRENCY=oldLimit
+  rmSync(dir,{recursive:true,force:true})
+ }
+})
+
+test('停用模型并发限制会放行排队请求且不遗留监听',async()=>{
+ const old=process.env.DSH_FLOW_MAX_MODEL_CONCURRENCY
+ process.env.DSH_FLOW_MAX_MODEL_CONCURRENCY='1'
+ resetHostRuntimeForTests()
+ let listenerCount=0
+ const ctx={on(name,fn){listenerCount++; return ()=>{listenerCount--;if(listenerCount<0)listenerCount=0}}}
+ const dispose=registerLiveModelLimit(ctx)
+ try{
+  const releaseFirst=await acquireModelSlot()
+  const pending=acquireModelSlot()
+  assert.deepEqual(modelConcurrencyStats(),{limit:1,active:1,queued:1})
+  dispose()
+  const releaseSecond=await Promise.race([pending,new Promise((_,reject)=>setTimeout(()=>reject(new Error('dispose left model request queued')),150))])
+  assert.equal(listenerCount,0)
+  assert.deepEqual(modelConcurrencyStats(),{limit:1,active:0,queued:0})
+  releaseFirst()
+  releaseSecond()
+ }finally{
+  dispose()
+  resetHostRuntimeForTests()
+  if(old===undefined)delete process.env.DSH_FLOW_MAX_MODEL_CONCURRENCY
+  else process.env.DSH_FLOW_MAX_MODEL_CONCURRENCY=old
+ }
+})
+
+test('停用工具并发限制会放行排队调用且保留清理后的状态',async()=>{
+ const previous=configureHostConcurrency(1)
+ let listener
+ const dispose=registerHostConcurrency({on(name,fn){listener=fn;return()=>{if(listener===fn)listener=undefined}}})
+ let releaseFirst
+ try{
+  const first=listener({name:'read',callId:'a'},async()=>{
+   await new Promise(resolve=>{releaseFirst=resolve})
+   return 'first'
+  })
+  const second=listener({name:'read',callId:'b'},async()=>'second')
+  await new Promise(resolve=>setTimeout(resolve,0))
+  assert.equal(typeof releaseFirst,'function')
+  dispose()
+  const result=await Promise.race([second,new Promise((_,reject)=>setTimeout(()=>reject(new Error('dispose left tool call queued')),150))])
+  assert.equal(result,'second')
+  assert.equal(listener,undefined)
+  assert.equal(hostConcurrencyLimit(),1)
+  releaseFirst()
+  assert.equal(await first,'first')
+ }finally{
+  dispose()
+  configureHostConcurrency(previous)
+ }
+})
+
+test('宿主补丁路由在无 inject/effect 的回退上下文也可显式撤销',()=>{
+ const routes=new Map()
+ const server={register(route){routes.set(route.path,route);return()=>routes.delete(route.path)}}
+ const stop=registerHostPatchControl({webServer:server,get(){return server}})
+ assert.equal(routes.has(HOST_PATCH_ROUTE),true)
+ stop()
+ stop()
+ assert.equal(routes.has(HOST_PATCH_ROUTE),false)
 })

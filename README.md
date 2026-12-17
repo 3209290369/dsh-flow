@@ -20,6 +20,15 @@ The local data directory is ~/.dsh/plugin-data/dsh-flow. Timings can overlap. Sa
 
 The optional `setup.js` helper targets the default DSH Desktop profile (`~/.dsh/profiles/desktop`). Set `DSH_PROFILE_DIR` to the profile directory when using a different profile or installation location. It copies every runtime module and verifies that the copied entry point can be imported. Running `node setup.js disable` also attempts to restore the host patch before disabling the bundle. The plugin runtime itself does not depend on a particular user name, home directory, or model account.
 
+## 3.4.2 behavior
+
+- **Disabling the plugin now tears down all runtime side effects explicitly.** Cordis still removes registered listeners/tools/system-prompt sections automatically; in addition the plugin's lifecycle disposer now:
+  - removes the `/dsh-flow/host-patch` HTTP route even in fallback contexts without `inject`/`effect`;
+  - restores every interpreter tracing variable (`NODE_OPTIONS`, `DSH_FLOW_TRACE_BASE`, `DSH_FLOW_TRACE_ROOT`, `PYTHONPATH`, `RUBYLIB`, `RUBYOPT`, `PHP_INI_SCAN_DIR`) immediately when a shell trace is still active, without waiting for the 10-minute timer;
+  - unblocks model requests and tool calls queued behind the plugin's concurrency limits instead of stranding them, removes listeners, and resets active/queued counters and continuation cursors;
+  - marks the plugin disposed so callbacks already in flight cannot inject prefetch summaries, record tracking hints, or enter a new trace environment after disable.
+- **What remains after disable:** already-started DSH turns are owned by the host and continue to completion (use the stop button to cancel them), and old conversation history still contains previously injected context. New turns/sessions no longer see `flow_*` tools or plugin hooks. A workspace titled `dsh-flow-demo` is just a folder name from the demo, not plugin state.
+
 ## 3.4.1 behavior
 
 - **Task progress and notes are shared across sessions in the same workspace.** The share key is a hash of the normalized session working directory (`session.header.cwd`), never the raw path or session ID. Files live under `~/.dsh/plugin-data/dsh-flow/projects/`: `<project-hash>.progress.json` for the latest task snapshot/file focus/history and `<project-hash>.notes.json` for manual notes. Sessions in different workspaces remain isolated; sessions without a workspace fall back to the legacy per-session behavior.

@@ -5,9 +5,9 @@ import {begin,configureAnchorCache,encode,flushAnchorCache,interrupt,memory,rest
 import {configureTokenMeter,meterContext,tokenDelta,tokenMeterOf} from './token-meter.js'
 import { tracker } from './tracker.js'
 import { registerWorkflow, prefetch, rememberReads, nativeRead, resetReads, resetFocusState, resetReadCursors } from './workflow.js'
-import { configureRuntimeTrace, enterRuntimeTraceEnvironment, isTracedShellTool } from './runtime-trace.js'
+import { configureRuntimeTrace, enterRuntimeTraceEnvironment, isTracedShellTool, releaseAllRuntimeTraceEnvironments } from './runtime-trace.js'
 import { registerHostConcurrency } from './host-limiter.js'
-import { registerLiveModelLimit, runtimeContinuationContexts } from './host-runtime.js'
+import { registerLiveModelLimit, releaseModelConcurrency, runtimeContinuationContexts } from './host-runtime.js'
 import { registerHostPatchControl } from './host-patch-control.js'
 
 export const name = 'dsh-flow'
@@ -21,14 +21,31 @@ export function apply(ctx) {
   // ahead, model concurrency) run live inside the plugin. No app.asar patch is
   // applied or required; an existing legacy patch can be rolled back from the
   // Plugins detail page with one click.
-  install(ctx,tracker())
+  const stop=install(ctx,tracker())
+  // Cordis removes ctx.on/ctx.tools registrations itself, but module-level
+  // environment, queued host calls and HTTP routes need an explicit disposer.
+  // Register the lifecycle effect last so it runs first when the plugin is
+  // disabled, before listeners are torn down.
+  try{
+    if(ctx&&'effect' in ctx&&typeof ctx.effect==='function')ctx.effect(()=>stop,'dsh-flow: lifecycle cleanup')
+  }catch{}
+  return stop
 }
 export function install(ctx,journal) {
+  let disposed=false
+  const cleanups=[]
+  const stop=()=>{
+    if(disposed)return
+    disposed=true
+    for(const cleanup of cleanups.splice(0).reverse()){
+      try{cleanup()}catch{}
+    }
+  }
   configureRuntimeTrace(journal?.dir)
   configureTokenMeter(tokenMeterOf(ctx))
-  registerHostConcurrency(ctx)
-  registerLiveModelLimit(ctx)
-  registerHostPatchControl(ctx)
+  cleanups.push(registerHostConcurrency(ctx))
+  cleanups.push(registerLiveModelLimit(ctx))
+  cleanups.push(registerHostPatchControl(ctx))
   const turns=new WeakMap()
   const bindings=new WeakMap()
   const starts=new WeakMap()
@@ -39,15 +56,23 @@ export function install(ctx,journal) {
     const release=traceReleases.get(exec)
     if(release){traceReleases.delete(exec);release()}
   }
+  cleanups.push(()=>{
+    for(const release of traceReleases.values()){try{release()}catch{}}
+    traceReleases.clear()
+    releaseAllRuntimeTraceEnvironments()
+    releaseModelConcurrency()
+  })
   registerWorkflow(ctx,journal)
   ctx.systemPrompt.section({name,order:41,text:instructions})
   ctx.systemPrompt.context?.({name:'dsh-flow-progress',order:42,interpolate:false,
     text:({agent})=>journal.context(agent)})
   ctx.on('agent/pre-step',async(event,next)=>{
+    if(disposed)return next()
     const decision=await next()
-    if (decision?.kind!=='enter') return decision
+    if(disposed||decision?.kind!=='enter')return decision
     configureAnchorCache(event.agent,journal?.dir)
     await restoreAnchorCache(event.agent).catch(()=>{})
+    if(disposed)return decision
     begin(event.agent,event.step,event.messages?.some(m=>m.source?.kind==='user'))
     const hasUser=decision.messages?.some?.(m=>m.role==='user'&&m.source?.kind==='user')
     if(hasUser&&userTurns.get(event.agent)!==event.turn){
@@ -57,27 +82,33 @@ export function install(ctx,journal) {
     let enriched=decision
     try { enriched=await journal.step(event,decision,()=>resetFocusState(event.agent)) ?? decision }
     catch { resetFocusState(event.agent); return decision }
+    if(disposed)return decision
     const userMessage=[...(event.messages??[])].reverse().find(m=>m?.role==='user'&&m?.source?.kind==='user'&&Array.isArray(m.content)&&m.content.some(x=>x?.type==='text'))
     if(userMessage?.source?.kind==='user' && event.agent){
       await learn(event.agent,journal.dir).catch(()=>{})
       const latestText=userMessage.content.filter(x=>x?.type==='text').map(x=>x.text).join('\n')
       turns.set(event.agent,startTurn(latestText,journal.binding(event.agent),event.turn))
     }
+    if(disposed)return decision
     const userText=userMessage?.content?.filter(x=>x?.type==='text').map(x=>x.text).join('\n')
     let index=userMessage?decision.messages.indexOf(userMessage):-1
     if(index<0&&userText)index=decision.messages.findIndex(m=>m?.role==='user'&&m?.source?.kind==='user'&&
       (Array.isArray(m.content)?m.content:[]).filter(x=>x?.type==='text').map(x=>x.text).join('\n')===userText)
     const withRuntimeContinuation=async value=>{
-      if(!value||!event.agent)return value
+      if(disposed||!value||!event.agent)return value
       const extra=await runtimeContinuationContexts(ctx.tools,event.agent,value,event.signal).catch(()=>[])
+      if(disposed)return decision
       return extra.length?{...value,messages:[...(value.messages??[]),...extra]}:value
     }
     if (index<0) return withRuntimeContinuation(enriched)
-    return withRuntimeContinuation(await prefetch(ctx.tools,event,enriched,journal,enriched.messages[index]))
+    const nextDecision=await prefetch(ctx.tools,event,enriched,journal,enriched.messages[index])
+    return disposed?decision:withRuntimeContinuation(nextDecision)
   })
   ctx.on('agent/turn-stopping',async event=>{
+    if(disposed)return
     const {agent}=event
     await review(ctx.tools,journal,event,turns.get(agent)).catch(()=>{})
+    if(disposed)return
     const state=memory(agent)
     const events=agent.session?.snapshotEvents?.()??[]
     const usage=events.slice(events.findLastIndex(e=>e.type==='turn/start')+1).filter(e=>e.type==='assistant/message'&&e.data?.usage)
@@ -101,8 +132,9 @@ export function install(ctx,journal) {
     await Promise.allSettled([flushAnchorCache(agent),journal.flush(agent),persist(agent)])
   })
   ctx.on('tools/pre-execute',async(exec,next)=>{
+    if(disposed)return next()
     const gate=await next()
-    if (gate?.kind==='allow') {
+    if(!disposed&&gate?.kind==='allow') {
       starts.set(exec,performance.now())
       epochs.set(exec,memory(exec.agent).epoch)
       bindings.set(exec,journal.binding?.(exec.agent))
@@ -113,8 +145,9 @@ export function install(ctx,journal) {
   })
   ctx.on('tools/post-execute',async(exec,result,next)=>{
     releaseTrace(exec)
+    if(disposed)return next()
     let decision=await next()
-    if (decision?.kind!=='accept' || exec.parent!==undefined || exec.callId?.startsWith('flow-')) return decision
+    if(disposed||decision?.kind!=='accept' || exec.parent!==undefined || exec.callId?.startsWith('flow-')) return decision
     try {
       const agent=exec.agent
       const binding=bindings.get(exec)
@@ -158,9 +191,11 @@ export function install(ctx,journal) {
         removed=Math.max(0,beforeText.length-content[0].text.length)
         priced=tokenDelta(beforeText,content[0].text)
       }
+      if(disposed)return decision
       const hint=await journal.record(exec,result,canHint,removed,elapsed,reused,bindings.get(exec),hit,priced.tokens,priced.source)
-      if (hint && canHint) return {...decision,content:[...content,{type:'text',text:'[dsh-flow] '+hint}]}
+      if (hint && canHint && !disposed) return {...decision,content:[...content,{type:'text',text:'[dsh-flow] '+hint}]}
     } catch { /* Preserve DSH results if tracking is unavailable. */ }
     return decision
   })
+  return stop
 }

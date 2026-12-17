@@ -8,6 +8,7 @@ import { traceRootDir } from './runtime-trace-core.mjs'
 let traceBase = join(homedir(), '.dsh', 'plugin-data', 'dsh-flow', 'runtime-traces')
 let active = 0
 let savedEnvironment
+const activeReleases = new Set()
 const trackedKeys = ['NODE_OPTIONS', 'DSH_FLOW_TRACE_BASE', 'DSH_FLOW_TRACE_ROOT', 'PYTHONPATH', 'RUBYLIB', 'RUBYOPT', 'PHP_INI_SCAN_DIR']
 const hookDir = fileURLToPath(new URL('./runtime-trace/', import.meta.url))
 const hookUrl = pathToFileURL(fileURLToPath(new URL('./runtime-trace-hook.mjs', import.meta.url))).href
@@ -85,13 +86,26 @@ export function enterRuntimeTraceEnvironment(root) {
   const release = () => {
     if (released) return
     released = true
+    activeReleases.delete(release)
     if (timer) clearTimeout(timer)
     active--
-    if (active === 0) restoreEnvironment()
+    if (active <= 0) {
+      active = 0
+      restoreEnvironment()
+    }
   }
+  activeReleases.add(release)
   timer = setTimeout(release, 10 * 60 * 1000)
   timer.unref?.()
   return release
+}
+
+/** Restore injected interpreter environment immediately, e.g. on plugin dispose. */
+export function releaseAllRuntimeTraceEnvironments() {
+  for (const release of [...activeReleases]) release()
+  activeReleases.clear()
+  active = 0
+  restoreEnvironment()
 }
 
 export async function withRuntimeTraceEnvironment(run, root) {
