@@ -8,6 +8,6 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - run: gh release upload v3.4.1 releases/dsh-flow-3.4.1.tgz --clobber
+      - run: gh release upload v3.4.2 releases/dsh-flow-3.4.1.tgz --clobber
         env:
           GH_TOKEN: ${{ github.token }}
