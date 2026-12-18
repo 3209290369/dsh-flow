@@ -1,4 +1,5 @@
 import fs from 'node:fs'
+import './runtime.js'
 import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { createRequire } from 'node:module'
@@ -31,8 +32,23 @@ if (process.argv[2] === 'disable') {
   config.dsh.profile.bundles = bundles.filter(x => x !== name)
 } else {
   fs.mkdirSync(vendor, { recursive: true })
-  for (const file of ['adaptive.js','analyzers.js','runners.js','coverage.js','commands.js','dependencies.js','review.js','engine.js','tracker.js','workflow.js','stream-adapter.js','index.js','cordis.patch.yml','package.json']) {
+  // Remove host-patching artifacts left by older dsh-flow installs.
+  fs.rmSync(join(vendor, 'host-patch'), { recursive: true, force: true })
+  for (const file of ['client.js', 'host-patch-control.js']) {
+    fs.rmSync(join(vendor, file), { force: true })
+  }
+  for (const file of ['adaptive.js','analyzers.js','runners.js','coverage.js','evidence.js','commands.js','dependencies.js','build-manifests.js','review.js','engine.js','token-meter.js','host-limiter.js','host-stream.js','host-runtime.js','tracker.js','context-message.js','checkpoint-store.js','progress-store.js','task-brief.js','plan-audit.js','test-verification.js','workflow.js','workflow-config.js','read-request.js','read-batch.js','progressive-read.js','import-resolver.js','multilingual.js','sensitive.js','stream-adapter.js','runtime-trace.js','runtime-trace-hook.mjs','runtime-trace-core.mjs','index.js','runtime.js','cordis.patch.yml','package.json','README.md','plan-eval.mjs','verification-3.4.3.md','verification-3.4.2.md','verification-3.4.1.md','verification-3.4.0.md']) {
     fs.copyFileSync(new URL(file, import.meta.url), join(vendor, file))
+  }
+  for (const file of ['eval/plan-cases.json','eval/dsh-log-to-case.mjs','eval/recorded-deepseek-v4.1-flash.jsonl']) {
+    const target = join(vendor, file)
+    fs.mkdirSync(dirname(target), { recursive: true })
+    fs.copyFileSync(new URL(file, import.meta.url), target)
+  }
+  for (const file of ['runtime-trace/php/runtime-trace-php.php','runtime-trace/python/sitecustomize.py','runtime-trace/ruby/dsh_flow_runtime_trace.rb']) {
+    const target = join(vendor, file)
+    fs.mkdirSync(dirname(target), { recursive: true })
+    fs.copyFileSync(new URL(file, import.meta.url), target)
   }
   if (!fs.existsSync(link)) {
     fs.mkdirSync(dirname(link), { recursive: true })

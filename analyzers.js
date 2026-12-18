@@ -5,7 +5,7 @@ import { join, posix } from 'node:path'
 const encode=text=>Buffer.from(text).toString('base64')
 const ANALYZER_VERSION=2
 const maxScanChars=Math.max(16000,Math.min(10000000,Number(process.env.DSH_FLOW_MAX_SCAN_CHARS)||2000000))
-const maxDependencies=Math.max(8,Math.min(64,Number(process.env.DSH_FLOW_MAX_DEPENDENCIES)||8))
+const maxDependencies=Math.max(8,Math.min(64,Number(process.env.DSH_FLOW_MAX_DEPENDENCIES)||16))
 
 const pythonSource = String.raw`
 import ast,base64,json,os,sys
@@ -42,7 +42,7 @@ for node in ast.walk(tree):
     elif isinstance(node,ast.Call) and node.args and isinstance(node.args[0],ast.Constant) and isinstance(node.args[0].value,str):
         name=(getattr(node.func,'id',None) or getattr(node.func,'attr',None) or '')
         if name in ('__import__','import_module'): add_module(root,node.args[0].value)
-print(json.dumps(sorted(found)[:8]))
+print(json.dumps(sorted(found)[:${maxDependencies}]))
 `
 
 const typescriptSource = String.raw`(async()=>{
@@ -80,7 +80,7 @@ try{ts=await import('typescript')}catch{
     const result=await esbuild.build({entryPoints:[absolute],bundle:true,write:false,metafile:true,packages:'external',logLevel:'silent'});
     for(const input of Object.keys(result.metafile?.inputs??{}))add(input);
   }catch{}
-  console.log(JSON.stringify([...found].slice(0,8)));
+  console.log(JSON.stringify([...found].slice(0,${maxDependencies})));
   return;
 }
 const defaults={allowJs:true,moduleResolution:ts.ModuleResolutionKind.NodeNext};
@@ -125,7 +125,7 @@ for(const spec of specs){
   if(!resolved||!fs.existsSync(resolved))continue;
   add(resolved);
 }
-console.log(JSON.stringify([...found].slice(0,8)));
+console.log(JSON.stringify([...found].slice(0,${maxDependencies})));
 })()`
 
 function safeRelative(path) {
@@ -183,6 +183,7 @@ async function typescriptDependencies(tools,exec,path,baseSignal) {
 }
 async function goDependencies(tools,exec,path,baseSignal) {
   const slash=path.replaceAll('\\','/'),dir=posix.dirname(slash)
+  if(/['"\r\n\0]/.test(dir))throw Error('analyzer unavailable: unsafe path')
   const signal=AbortSignal.any([baseSignal,AbortSignal.timeout(8000)].filter(Boolean))
   const out=await shell(tools,exec.agent,signal,`go list -deps -f '{{.Dir}}|{{range .GoFiles}}{{.}};{{end}}{{range .CgoFiles}}{{.}};{{end}}{{range .TestGoFiles}}{{.}};{{end}}{{range .XTestGoFiles}}{{.}};{{end}}' './${dir}'`)
   if(!out)return []

@@ -1,10 +1,15 @@
 {
   "name": "dsh-flow",
   "displayName": "dsh-flow",
-  "version": "3.3.7",
+  "version": "3.4.3",
   "description": "A DeepSeek Harness plugin for automatic file prefetching, parallel reads, content deduplication, and task progress tracking.",
   "type": "module",
-  "exports": "./index.js",
+  "engines": {
+    "node": ">=24"
+  },
+  "exports": {
+    ".": "./index.js"
+  },
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"
@@ -14,11 +19,7 @@
     "test": "node --test flow.test.js",
     "eval:plan": "node plan-eval.mjs",
     "eval:recorded": "node plan-eval.mjs --recorded eval/recorded-deepseek-v4.1-flash.jsonl",
-    "bench": "node bench.cjs",
-    "patch:host": "node host-patch/reapply-host-patch.mjs"
-  },
-  "optionalDependencies": {
-    "@electron/asar": "^4.3.4"
+    "bench": "node bench.cjs"
   },
   "repository": {
     "type": "git",
@@ -26,27 +27,59 @@
   },
   "files": [
     "index.js",
+    "runtime.js",
+    "runtime-trace.js",
+    "runtime-trace-hook.mjs",
+    "runtime-trace-core.mjs",
+    "runtime-trace/php/runtime-trace-php.php",
+    "runtime-trace/python/sitecustomize.py",
+    "runtime-trace/ruby/dsh_flow_runtime_trace.rb",
     "workflow.js",
+    "context-message.js",
+    "workflow-config.js",
+    "read-request.js",
+    "read-batch.js",
+    "progressive-read.js",
+    "import-resolver.js",
+    "multilingual.js",
+    "sensitive.js",
     "tracker.js",
+    "checkpoint-store.js",
+    "progress-store.js",
+    "task-brief.js",
+    "plan-audit.js",
+    "test-verification.js",
     "engine.js",
+    "token-meter.js",
+    "host-limiter.js",
+    "host-stream.js",
+    "host-runtime.js",
     "adaptive.js",
     "analyzers.js",
     "runners.js",
     "stream-adapter.js",
     "coverage.js",
+    "evidence.js",
     "commands.js",
     "dependencies.js",
+    "build-manifests.js",
     "review.js",
     "cordis.patch.yml",
     "flow.test.js",
     "bench.cjs",
     "bench.ps1",
-    "host-patch/dsh-agent-loop-index.js",
-    "host-patch/reapply-host-patch.mjs",
     "plan-eval.mjs",
     "eval/plan-cases.json",
     "eval/dsh-log-to-case.mjs",
     "eval/recorded-deepseek-v4.1-flash.jsonl",
+    "verification-3.4.3.md",
+    "verification-3.4.2.md",
+    "verification-3.4.1.md",
+    "verification-3.4.0.md",
+    "verification-3.3.11.md",
+    "verification-3.3.10.md",
+    "verification-3.3.9.md",
+    "verification-3.3.8.md",
     "verification-3.3.7.md",
     "verification-3.3.6.md",
     "verification-3.0.0.md",
@@ -56,7 +89,7 @@
     "verification-2.6.0.md",
     "verification-2.5.0.md",
     "verification-2.4.0.md",
-    "setup.js"
+    "setup.js",
+    "README.md"
   ]
 }
-

@@ -1,20 +1,31 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { tracker, auditPlan } from './tracker.js'
-import { mkdtempSync, rmSync, writeFileSync, readFileSync, readdirSync, utimesSync } from 'node:fs'
+import { mkdtempSync, rmSync, writeFileSync, readFileSync, readdirSync, utimesSync, statSync, mkdirSync, existsSync } from 'node:fs'
 import { apply, install } from './index.js'
 import { batch, progress, compact, prefetch, requestedFiles, completeRead, registerWorkflow, resetReadCursors, flowReadStream } from './workflow.js'
 import { mkdtemp, rmdir } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { tmpdir, homedir } from 'node:os'
+import { join, delimiter, dirname } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { parseCoverage } from './coverage.js'
 import { scanDependencies } from './dependencies.js'
+import { observeCoverage, pathKey } from './engine.js'
+import { configureTokenMeter } from './token-meter.js'
 import { analyzeDependencies, parseAnalyzerOutput } from './analyzers.js'
 import { evaluatePlanCases } from './plan-eval.mjs'
 import { executeToolStream, supportsToolStream } from './stream-adapter.js'
 import { validTestCommand } from './commands.js'
 import { detectTestRunners } from './runners.js'
+import { configureRuntimeTrace, withRuntimeTraceEnvironment, loadRuntimeTrace, enterRuntimeTraceEnvironment } from './runtime-trace.js'
+import { traceRootDir, normalizeTracePath } from './runtime-trace-core.mjs'
+import { isBlockedPath, containsSecretContent, sanitizeContent } from './sensitive.js'
+import { loadBuildManifests, matchBuildRoutes, clearBuildManifestCache } from './build-manifests.js'
+import { configureHostConcurrency, hostConcurrencyLimit, registerHostConcurrency } from './host-limiter.js'
+import { HOST_STREAM_BRIDGE_KEY, hostStreamingAvailable, publishHostStreamItem } from './host-stream.js'
+import { acquireModelSlot, modelConcurrencyStats, registerLiveModelLimit, resetHostRuntimeForTests, runtimeContinuationContexts } from './host-runtime.js'
+import { emptyState, activate, taskKey } from './checkpoint-store.js'
+import { saveSharedProgress, clearSharedTask } from './progress-store.js'
 
 test('覆盖率只从逐文件机器或报告表中提取，不把全项目摘要映射到目标文件',()=>{
  const lcov=[
@@ -206,15 +217,23 @@ test('速读保留原始消息并遵守拒绝决定', async () => {
     const decision={kind,messages:[msg]}
     const result=await prefetch(tools,{messages:[msg],agent:{}},decision)
     assert.equal(msg.content.length,1)
-    return result.messages[0].content
+    assert.equal(result.messages[0].content.length,1)
+    assert.equal(result.messages[0],msg)
+    return result
   }
-  for(const text of ['不要读 a.txt','速读 a.txt','速读 ../a.txt\n统计','速读 *.txt\n统计']) await run(text)
-  await run('速读 a.txt\n统计','reject')
-  await run('速读 a.txt\n统计','enter','runtime-context')
+  for(const text of ['不要读 a.txt','速读 a.txt','速读 ../a.txt\n统计','速读 *.txt\n统计']) assert.equal((await run(text)).messages.length,1)
+  assert.equal((await run('速读 a.txt\n统计','reject')).messages.length,1)
+  assert.equal((await run('速读 a.txt\n统计','enter','runtime-context')).messages.length,1)
   assert.equal(calls.length,0)
-  const content=await run('速读 a.txt、目录/b.csv\n统计')
+  const result=await run('速读 a.txt、目录/b.csv\n统计')
   assert.equal(calls[0].calls.length,2)
-  assert.match(content[1].text,/value=91/)
+  assert.equal(result.messages.length,2)
+  const context=result.messages[1]
+  assert.equal(context.source.kind,'dsh-flow')
+  assert.equal(context.source.form,'notice')
+  assert.match(context.source.summary,/2 个文件/)
+  assert.equal(typeof context.id,'string');assert.ok(context.id.length>0)
+  assert.match(context.content[0].text,/value=91/)
 })
 
 test('日常中文、路径、引号和文件列表无需速读前缀',()=>{
@@ -222,10 +241,16 @@ test('日常中文、路径、引号和文件列表无需速读前缀',()=>{
   assert.deepEqual(requestedFiles('请分析`src\\main.ts`和“目录/数据.csv”的内容'),['src/main.ts','目录/数据.csv'])
   assert.deepEqual(requestedFiles('读a.txt、b.txt、a.txt，计算总和'),['a.txt','b.txt'])
   assert.deepEqual(requestedFiles('看看 package.json 里的依赖'),['package.json'])
+  assert.deepEqual(requestedFiles('请读取 calc.test.js，并运行 calc.test.js'),['calc.test.js'])
+  assert.deepEqual(requestedFiles('请读取 math.js 和 calc.js，并运行 calc.test.js 看看为什么失败。'),['math.js','calc.js','calc.test.js'])
   assert.deepEqual(requestedFiles('Compare a.txt and b.txt'),['a.txt','b.txt'])
   assert.deepEqual(requestedFiles('analiza src/a.ts'),['src/a.ts'])
   assert.deepEqual(requestedFiles('прочитай docs/readme.md'),['docs/readme.md'])
   assert.deepEqual(requestedFiles('確認して src/a.ts'),['src/a.ts'])
+})
+test('Windows 路径 key 忽略大小写但保留显示路径拼写',()=>{
+  assert.equal(pathKey('Src/Utils/Main.TS','win32'),'src/utils/main.ts')
+  assert.notEqual(pathKey('Src/Utils/Main.TS','linux'),pathKey('src/utils/main.ts','linux'))
 })
 test('普通讨论、否定、链接、目录外路径和敏感文件名跳过预读',()=>{
   for(const text of ['a.txt 是什么？','帮我分析 a.txt，但不要读取文件','怎么读取 a.txt',
@@ -243,6 +268,24 @@ test('相同完整正文只发送一次，差异、错误、截断和部分读�
   const result=compact([row,{...row,path:'b'},...others])
   assert.deepEqual(result,[row,{path:'b',ok:true,sameTextAs:'a'},...others])
 })
+test('短正文也按 JSON 大小决定是否去重',()=>{
+  const text='1: x\n(End of file - total 1 lines)'
+  const a={path:'a'.repeat(200),ok:true,text,clipped:false},b={...a,path:'b'}
+  assert.deepEqual(compact([a,b]),[a,b])
+})
+
+test('脱敏正文不做 sameTextAs 引用，敏感内容不建立正文 anchor',()=>{
+  const text='1: '+'a'.repeat(160)+'\n(End of file - total 1 lines)'
+  const first={path:'a',ok:true,redacted:true,text,clipped:false}
+  const second={...first,path:'b'}
+  assert.deepEqual(compact([first,second]),[first,second])
+
+  const agent={}
+  const secret='apiKey = supersecret\n(End of file - total 2 lines)'
+  assert.equal(encode(agent,'config.js',secret),undefined)
+  assert.equal(encode(agent,'.env',text),undefined)
+  assert.equal(memory(agent).anchors.size,0)
+})
 
 test('模型收到的两个工具都声明对象参数及必填字段', () => {
   const tools = []
@@ -256,9 +299,13 @@ test('模型收到的两个工具都声明对象参数及必填字段', () => {
   }
 })
 
-test('安装辅助脚本使用显式指定的 DSH profile',async()=>{
+test('安装辅助脚本使用显式指定的 DSH profile 并复制 3.4.3 文档与评估器',async()=>{
   const profile=mkdtempSync(join(tmpdir(),'flow-profile-'))
   try{
+    mkdirSync(join(profile,'vendor','dsh-flow','host-patch'),{recursive:true})
+    writeFileSync(join(profile,'vendor','dsh-flow','host-patch','stale.txt'),'legacy artifact')
+    writeFileSync(join(profile,'vendor','dsh-flow','client.js'),'legacy artifact')
+    writeFileSync(join(profile,'vendor','dsh-flow','host-patch-control.js'),'legacy artifact')
     writeFileSync(join(profile,'package.json'),JSON.stringify({name:'test-profile',dependencies:{},dsh:{profile:{bundles:[]}}}))
     const env={...process.env,DSH_PROFILE_DIR:profile}
     await promisify(execFile)(process.execPath,['setup.js'],{cwd:new URL('.',import.meta.url),env})
@@ -266,6 +313,13 @@ test('安装辅助脚本使用显式指定的 DSH profile',async()=>{
     assert.ok(config.dsh.profile.bundles.includes('dsh-flow'))
     assert.equal(config.dependencies['dsh-flow'],'file:./vendor/dsh-flow')
     assert.ok(readFileSync(join(profile,'vendor','dsh-flow','engine.js'),'utf8').includes('export function canonical'))
+    assert.ok(readFileSync(join(profile,'vendor','dsh-flow','verification-3.4.3.md'),'utf8').length>0)
+    assert.equal(JSON.parse(readFileSync(join(profile,'vendor','dsh-flow','package.json'),'utf8')).version,'3.4.3')
+    assert.ok(readFileSync(join(profile,'vendor','dsh-flow','plan-eval.mjs'),'utf8').includes('evaluatePlanCases'))
+    assert.equal(existsSync(join(profile,'vendor','dsh-flow','runtime-trace','python','__pycache__')),false)
+    assert.equal(existsSync(join(profile,'vendor','dsh-flow','host-patch')),false)
+    assert.equal(existsSync(join(profile,'vendor','dsh-flow','client.js')),false)
+    assert.equal(existsSync(join(profile,'vendor','dsh-flow','host-patch-control.js')),false)
     const copied=await import(pathToFileURL(join(profile,'vendor','dsh-flow','index.js')).href+`?test=${Date.now()}`)
     assert.equal(copied.name,'dsh-flow')
     assert.equal(typeof copied.install,'function')
@@ -303,6 +357,125 @@ test('进度在磁盘保存，按会话隔离且可清除',async()=>{
   await run('one','clear')
   assert.match(await run('one','load'),/没有/)
   await rmdir(dir)
+})
+test('任务进度备注在同一工作区跨会话共享，不同工作区隔离并可清除',async()=>{
+  const dir=await mkdtemp(join(tmpdir(),'flow-shared-notes-'))
+  try{
+    const make=(id,cwd)=>({session:{header:{id,cwd}}})
+    await progress({action:'save',note:'math.js 已定位，下一步验证',taskId:'turn-1'}, {agent:make('one','D:/repo/shared')}, dir, {taskBrief:'修复 add 函数'})
+    const loaded=await progress({action:'load',taskId:'turn-1'}, {agent:make('two','D:/repo/shared')}, dir, {taskBrief:'修复 add 函数'})
+    assert.equal(JSON.parse(loaded).note,'math.js 已定位，下一步验证')
+    // 新会话没有匹配任务时不应自动带入其他任务的备注。
+    assert.match(await progress({action:'load',taskId:'turn-9'}, {agent:make('three','D:\\repo\\shared')}, dir, {taskBrief:'其他任务'}),/当前任务没有保存备注/)
+    assert.match(await progress({action:'load',taskId:'turn-1'}, {agent:make('four','D:/repo/other')}, dir, {taskBrief:'修复 add 函数'}),/没有/)
+    await progress({action:'clear',scope:'workspace'},{agent:make('two','D:/repo/shared')},dir)
+    assert.match(await progress({action:'load',taskId:'turn-1'}, {agent:make('five','D:/repo/shared')}, dir, {taskBrief:'修复 add 函数'}),/没有/)
+    assert.equal(readdirSync(join(dir,'projects')).filter(name=>name.endsWith('.notes.json')).length,0)
+  }finally{rmSync(dir,{recursive:true,force:true})}
+})
+test('新会话在同一工作区自动恢复上一会话的任务进度、文件和备注，其他工作区不继承',async t=>{
+  const dir=mkdtempSync(join(tmpdir(),'flow-shared-progress-'))
+  t.after(()=>rmSync(dir,{recursive:true,force:true}))
+  function boot(cwd){
+    const histories=new Map()
+    const h={}
+    const createAgent=id=>{
+      if(!histories.has(id))histories.set(id,[])
+      return {session:{header:{id,cwd},snapshotEvents:()=>histories.get(id)}}
+    }
+    const j=tracker(dir)
+    install({tools:{register(x){h[x.name]=x.execute}},systemPrompt:{section(){},context(x){h.context=x.text}},on(k,v){h[k]=v}},j)
+    const step=async(agent,text,turn=1)=>{
+      const history=agent.session.snapshotEvents()
+      const messages=[{role:'user',source:{kind:'user'},content:[{type:'text',text}]}]
+      history.push({type:'turn/start',data:{turn}},{type:'user/message',data:messages[0]})
+      return h['agent/pre-step']({agent,step:1,turn,messages},async()=>({kind:'enter',messages}))
+    }
+    return {h,j,createAgent,step}
+  }
+  const a=boot('D:/repo/shared')
+  const agentA=a.createAgent('session-a')
+  await a.step(agentA,'修复 add 函数并验证 math.js',1)
+  await a.h['tools/post-execute']({name:'edit',agent:agentA,arguments:{file_path:'math.js'}},{content:[{type:'text',text:'ok'}]},async()=>({kind:'accept'}))
+  await a.h.flow_progress({action:'save',note:'add 已修改，下一步运行 math 测试'},{agent:agentA})
+  await a.j.flush(agentA)
+
+  const b=boot('D:/repo/shared')
+  const agentB=b.createAgent('session-b')
+  const resumed=await b.step(agentB,'继续上次的任务',1)
+  const context=contextText(resumed)
+  assert.match(context,/修复 add 函数/)
+  assert.match(context,/math\.js/)
+  assert.match(context,/add 已修改，下一步运行 math 测试/)
+  assert.match(await b.h.flow_progress({action:'load'},{agent:agentB}),/下一步运行 math 测试/)
+  const bTool=await b.h['tools/pre-execute']({agent:agentB,name:'read',arguments:{file_path:'math.js'}},async()=>({kind:'allow'}))
+  assert.equal(bTool.kind,'allow')
+  assert.equal((await b.j.stats(agentB)).task.turn,1)
+
+  const other=boot('D:/repo/other')
+  const agentC=other.createAgent('session-c')
+  const unrelated=await other.step(agentC,'继续',1)
+  assert.doesNotMatch(contextText(unrelated),/修复 add 函数/)
+  assert.match(await other.h.flow_progress({action:'load'},{agent:agentC}),/任务没有保存备注|没有保存进度/)
+
+  await b.h.flow_progress({action:'clear',scope:'workspace'},{agent:agentB})
+  const again=boot('D:/repo/shared')
+  const agentD=again.createAgent('session-d')
+  assert.match(await again.h.flow_progress({action:'load'},{agent:agentD}),/没有/)
+})
+
+test('同一工作区不同会话的相同轮次任务使用稳定 ID 分开保存',async t=>{
+ const dir=mkdtempSync(join(tmpdir(),'flow-task-ids-'))
+ t.after(()=>rmSync(dir,{recursive:true,force:true}))
+ const agent={session:{header:{cwd:'D:/repo/shared'}}}
+ const first=emptyState();activate(first);first.task.turn=1;first.task.brief='修复 a.js'
+ const second=emptyState();activate(second);second.task.turn=1;second.task.brief='修复 b.js'
+ assert.notEqual(taskKey(first),taskKey(second))
+ await saveSharedProgress(agent,dir,first)
+ await saveSharedProgress(agent,dir,second)
+ const project=readdirSync(join(dir,'projects')).find(name=>name.endsWith('.progress.json'))
+ const saved=JSON.parse(readFileSync(join(dir,'projects',project),'utf8'))
+ assert.equal(saved.task.brief,'修复 b.js')
+ assert.equal(saved.history.length,1)
+ assert.equal(saved.history[0].task.brief,'修复 a.js')
+})
+
+test('清除单个任务只移除该任务并保留工作区其他任务',async t=>{
+ const dir=mkdtempSync(join(tmpdir(),'flow-clear-scope-'))
+ t.after(()=>rmSync(dir,{recursive:true,force:true}))
+ const agent={session:{header:{cwd:'D:/repo/shared'}}}
+ const first=emptyState();activate(first);first.task.turn=1;first.task.brief='修复 a.js'
+ const second=emptyState();activate(second);second.task.turn=1;second.task.brief='修复 b.js'
+ await saveSharedProgress(agent,dir,first)
+ await saveSharedProgress(agent,dir,second)
+ await clearSharedTask(agent,dir,taskKey(second))
+ const project=readdirSync(join(dir,'projects')).find(name=>name.endsWith('.progress.json'))
+ const saved=JSON.parse(readFileSync(join(dir,'projects',project),'utf8'))
+ assert.equal(saved.task.brief,'修复 a.js')
+ assert.equal(saved.history.length,0)
+})
+
+test('验收记录保存文件哈希，文件被外部修改后自动撤回验证',async t=>{
+ const dir=mkdtempSync(join(tmpdir(),'flow-hash-'))
+ const cwd=mkdtempSync(join(tmpdir(),'flow-hash-project-'))
+ t.after(()=>{rmSync(dir,{recursive:true,force:true});rmSync(cwd,{recursive:true,force:true})})
+ writeFileSync(join(cwd,'a.js'),'export const value = 1\n')
+ const history=[]
+ const agent={session:{header:{id:'hash-session',cwd},snapshotEvents:()=>history}}
+ const journal=tracker(dir)
+ const message={role:'user',source:{kind:'user'},content:[{type:'text',text:'修改 a.js 并运行测试'}]}
+ history.push({type:'turn/start',data:{turn:1}},{type:'user/message',data:message})
+ await journal.step({agent,turn:1},{messages:[message]})
+ await journal.record({agent,name:'edit',arguments:{file_path:'a.js'}},{content:[]},false,0)
+ await journal.record({agent,name:'pwsh',arguments:{command:'node --test a.test.js'}},{value:{exitCode:0},content:[{text:'1 passed'}]},false,0)
+ const verified=await journal.stats(agent)
+ assert.equal(verified.pending,0)
+ assert.equal(verified.task.hashes.length,1)
+ writeFileSync(join(cwd,'a.js'),'export const value = 2\n')
+ const changed=await journal.stats(agent)
+ assert.equal(changed.pending,1)
+ assert.deepEqual(changed.task.outstanding,['a.js'])
+ assert.equal(changed.task.hashes.length,0)
 })
 
 function harness() {
@@ -345,7 +518,7 @@ test('成批编辑只提醒一次，拒绝和结构化结果保持原样', async
 })
 
 import { verification } from './tracker.js'
-function fixture(t) {
+function fixture(t,extras={}) {
   const dir=mkdtempSync(join(tmpdir(),'flow21-'))
   const agent={session:{header:{id:'one'},snapshotEvents:()=>history}}
   const history=[]
@@ -357,7 +530,7 @@ function fixture(t) {
   function boot(){
     const h={},j=tracker(dir)
     journals.push(j)
-    install({tools:{register(x){h[x.name]=x.execute}},systemPrompt:{section(){},context(x){h.context=x.text}},on(k,v){h[k]=v}},j)
+    install({tools:{register(x){h[x.name]=x.execute}},systemPrompt:{section(){},context(x){h.context=x.text}},on(k,v){h[k]=v},...extras},j)
     async function step(step,text,turn=1){
       const messages=text?[{role:'user',source:{kind:'user'},content:[{type:'text',text}]}]:[]
       if(text) history.push({type:'turn/start',data:{turn}},{type:'user/message',data:messages[0]})
@@ -402,21 +575,90 @@ test('普通命令与空测试不会重置提醒，测试通过后新修改再�
 })
 test('压缩后无需新消息即可提供上下文，重启恢复任务、文件和手动备注',async t=>{
   const {agent,step,tool,dir,h,boot}=fixture(t)
-  await step(1,'修正排版问题')
+  await step(1,'修正排版问题，必须保留现有接口。token=sk-secret123456789 不要写入磁盘。')
   await tool('edit',{file_path:'layout.css',content:'private-body'})
   await tool('compress')
   await step(2)
   assert.match(h.context({agent}),/修正排版问题.*layout.css/)
   assert.equal(h.context({agent:{session:{header:{id:'two'}}}}),'')
   const disk=readFileSync(join(dir,readdirSync(dir)[0]),'utf8')
-  assert.doesNotMatch(disk,/private-body|修正排版问题/)
+  assert.doesNotMatch(disk,/private-body|sk-secret123456789|token=sk/)
+  assert.match(disk,/修正排版问题/)
   await h.flow_progress({action:'save',note:'检查窄屏'},{agent})
   const resumed=boot()
   const response=await resumed.step(1,'继续',2)
-  assert.match(response.messages[0].content[1].text,/修正排版问题.*layout.css[\s\S]*检查窄屏/)
-  await resumed.h.flow_progress({action:'clear'},{agent})
+  assert.match(contextText(response),/修正排版问题.*layout.css[\s\S]*检查窄屏/)
+  assert.equal(response.messages[0].content.length,1)
+  await resumed.h.flow_progress({action:'clear',scope:'workspace'},{agent})
   assert.deepEqual(readdirSync(dir),[])
-  assert.equal((await boot().step(1,'继续',3)).messages[0].content.length,1)
+  const afterClear=await boot().step(1,'继续',3)
+  assert.equal(afterClear.messages[0].content.length,1)
+  assert.equal(contextTexts(afterClear).length,0)
+})
+test('历史被压缩或清空并重启后，检查点仍依靠脱敏摘要与约束恢复任务',async t=>{
+  const {agent,step,tool,dir,h,boot}=fixture(t)
+  const history=agent.session.snapshotEvents()
+  await step(1,'重构登录页布局并保留旧接口。必须运行测试验证。不要修改缓存文件。token=sk-secret123456789 禁止写入磁盘。')
+  await tool('edit',{file_path:'layout.css'})
+  await h.flow_progress({action:'save',note:'检查窄屏适配'},{agent})
+  const disk=readFileSync(join(dir,readdirSync(dir)[0]),'utf8')
+  assert.doesNotMatch(disk,/sk-secret123456789|token=sk/)
+  assert.match(disk,/"brief":"重构登录页布局/)
+  assert.match(disk,/"constraints":\[/)
+  history.length=0
+  const resumed=boot()
+  const response=await resumed.step(1,'继续',2)
+  const text=contextText(response)
+  assert.equal(response.messages[0].content.length,1)
+  assert.match(text,/重构登录页布局/)
+  assert.match(text,/必须运行测试验证/)
+  assert.match(text,/不要修改缓存文件/)
+  assert.match(text,/关键约束/)
+  assert.match(text,/layout\.css/)
+  assert.match(text,/检查窄屏适配/)
+})
+test('按任务描述词语回到更早的历史任务并恢复该任务备注',async t=>{
+  const {agent,step,stats,h}=fixture(t)
+  await step(1,'修复 add 函数并验证 math.js',1)
+  await h.flow_progress({action:'save',note:'add 已定位，下一步修改 math.js'},{agent})
+  await step(1,'写一首关于秋天的短诗',2)
+  const response=await step(1,'回到之前修复 add 函数的任务，继续处理。',3)
+  const current=await stats()
+  assert.match(current.task.brief,/修复 add 函数/)
+  assert.equal(current.archivedTasks,1)
+  assert.match(contextText(response),/修复 add 函数[\s\S]*add 已定位/)
+  assert.equal(response.messages[0].content.length,1)
+  const restoredContexts=contextTexts(response)
+  assert.equal(restoredContexts.length,1)
+  assert.equal(restoredContexts[0].source.kind,'dsh-flow')
+  assert.equal(restoredContexts[0].source.form,'notice')
+  assert.match(restoredContexts[0].source.summary,/已恢复历史任务进度与备注/)
+  assert.equal(typeof restoredContexts[0].id,'string')
+  const loaded=await h.flow_progress({action:'load'},{agent})
+  assert.match(loaded,/add 已定位/)
+  // 同样能按描述回到写诗任务，而不是总是落到最近归档任务
+  const back=await step(1,'回到写短诗的任务，继续润色。',4)
+  assert.match((await stats()).task.brief,/短诗/)
+  assert.doesNotMatch(contextText(back),/add 已定位/)
+  assert.equal(back.messages[0].content.length,1)
+})
+test('历史任务保留数超过旧的 12 上限并可从检查点恢复',async t=>{
+  const {step,stats,boot}=fixture(t)
+  for(let i=1;i<=15;i++)await step(1,`任务 ${i} 修改文件${i}.js`,i)
+  assert.equal((await stats()).archivedTasks,14)
+  assert.equal((await boot().stats()).archivedTasks,14)
+})
+test('任务备注保留数超过旧的 13 上限且按任务加载',async()=>{
+  const dir=await mkdtemp(join(tmpdir(),'flow-notes-'))
+  try{
+    const run=(action,taskId)=>progress({action,note:`备注-${taskId}`,taskId},{agent:{session:{header:{id:'notes'}}}},dir)
+    for(let i=0;i<70;i++)await run('save',`task-${String(i).padStart(2,'0')}`)
+    const saved=JSON.parse(readFileSync(join(dir,readdirSync(dir)[0]),'utf8'))
+    assert.equal(saved.notes.length,64)
+    assert.equal(saved.notes[0].taskId,'task-06')
+    assert.equal(saved.notes.at(-1).taskId,'task-69')
+    assert.match(await run('load','task-69'),/备注-task-69/)
+  }finally{rmSync(dir,{recursive:true,force:true})}
 })
 test('并发记录合并写入，清除后延迟保存不会恢复旧记录',async t=>{
   const {agent,tool,h,boot,dir}=fixture(t)
@@ -424,7 +666,7 @@ test('并发记录合并写入，清除后延迟保存不会恢复旧记录',asy
   await h['agent/turn-stopping']({agent})
   assert.equal((await boot().stats()).calls,25)
   await tool('read')
-  await h.flow_progress({action:'clear'},{agent})
+  await h.flow_progress({action:'clear',scope:'workspace'},{agent})
   await new Promise(r=>setTimeout(r,220))
   assert.deepEqual(readdirSync(dir),[])
 })
@@ -442,19 +684,196 @@ test('原生正文跨步骤复用，修改、显式补读与压缩后返回全�
   assert.match((await run('a')).content[0].text,/a{500}/)
   assert.equal((await stats()).reused,1)
 })
-test('批量读取限制正文总量并对临时失败降低并发',async()=>{
-  const sizes=[],agent={},paths=Array.from({length:8},(_,i)=>`${i}.txt`)
-  const tools={async execute({calls,maxParallelToolCalls}){
-    sizes.push(maxParallelToolCalls)
-    return {results:calls.map((c,i)=>({callId:c.id,result:sizes.length===1 && i===0 ? {isError:true,error:{info:{code:'EBUSY'}}}:{content:[{type:'text',text:'a'.repeat(5000)}]}}))}
-  }}
-  for(let i=0;i<2;i++){
-    const report=JSON.parse(await batch(tools,{paths},{agent}))
-    assert.ok(report.results.every(r=>r.clipped && r.text.length===2000))
+test('新用户轮次保留正文锚点，跨轮次仍可复用完整正文',async t=>{
+  const {tool,step,stats}=fixture(t)
+  const body=`<path>a.js</path>\n<type>file</type>\n<content>\n${source}\n</content>`
+  await step(1,'先读取 a.js')
+  await tool('read',{file_path:'a.js'},body)
+  await step(2,'继续检查 a.js')
+  const out=await tool('read',{file_path:'a.js'},body)
+  assert.match(out.content[0].text,/复用/)
+  assert.equal((await stats()).reused,1)
+})
+test('编辑其他文件不清空锚点，压缩后安全回退全文',async t=>{
+  const {tool,step}=fixture(t)
+  const body=`<path>a.js</path>\n<type>file</type>\n<content>\n${source}\n</content>`
+  await step(1,'先读取 a.js')
+  await tool('read',{file_path:'a.js'},body)
+  await tool('edit',{file_path:'other.js'})
+  await step(2,'继续检查 a.js')
+  assert.match((await tool('read',{file_path:'a.js'},body)).content[0].text,/复用/)
+  await tool('compress')
+  await step(3,'压缩后继续检查 a.js')
+  const full=await tool('read',{file_path:'a.js'},body)
+  assert.match(full.content[0].text,/v13/)
+  assert.doesNotMatch(full.content[0].text,/复用/)
+})
+test('锚点缓存按会话持久化，插件重启恢复会话后仍复用正文',async t=>{
+  const dir=mkdtempSync(join(tmpdir(),'flow-anchor-'))
+  t.after(()=>rmSync(dir,{recursive:true,force:true}))
+  const body=`<path>a.js</path>\n<type>file</type>\n<content>\n${source}\n</content>`
+  const make=()=>{
+    const history=[],h={},j=tracker(dir)
+    const agent={session:{header:{id:'resume-one'},snapshotEvents:()=>history}}
+    install({tools:{register(x){h[x.name]=x.execute}},systemPrompt:{section(){},context(){}},on(k,v){h[k]=v}},j)
+    const pre=async(step,turn)=>{
+      const messages=[{role:'user',source:{kind:'user'},content:[{type:'text',text:'读取 a.js'}]}]
+      history.push({type:'turn/start',data:{turn}},{type:'user/message',data:messages[0]})
+      return h['agent/pre-step']({agent,step,turn,messages},async()=>({kind:'enter',messages}))
+    }
+    const tool=async(name,args,text)=>{
+      const exec={agent,name,arguments:args}
+      await h['tools/pre-execute'](exec,async()=>({kind:'allow'}))
+      return h['tools/post-execute'](exec,{content:[{type:'text',text}],value:{}},async()=>({kind:'accept'}))
+    }
+    return {agent,h,j,pre,tool}
   }
-  assert.deepEqual(sizes,[4,1,2])
+  const first=make()
+  await first.pre(1,1)
+  await first.tool('read',{file_path:'a.js'},body)
+  await first.j.flush(first.agent)
+  const second=make()
+  await second.pre(1,2)
+  const out=await second.tool('read',{file_path:'a.js'},body)
+  assert.match(out.content[0].text,/复用/)
+  assert.equal((await second.j.stats(second.agent)).reused,1)
+  await second.j.flush(second.agent)
+})
+test('去重 token 节省使用宿主 tokenMeter 计量，并记录提供方 usage',async t=>{
+  const meter={
+    estimateMessage(message){const text=(message.content??[]).map(x=>x.text??'').join('');return Math.ceil(text.length/3)+7},
+    measure(){return {totalTokens:321,surfaceTokens:300,baseline:{kind:'usage'},nodes:[]}},
+  }
+  const {agent,h,step,tool,stats}=fixture(t,{tokenMeter:meter})
+  const body=`<path>a.js</path>\n<type>file</type>\n<content>\n${source}\n</content>`
+  await step(1,'读取 a.js')
+  const fullOut=await tool('read',{file_path:'a.js'},body)
+  await step(2,'再看 a.js')
+  const out=await tool('read',{file_path:'a.js'},body)
+  assert.match(out.content[0].text,/复用/)
+  const m=await stats()
+  assert.equal(m.tokenMeasurement,'host-token-meter')
+  assert.equal(m.estimatedTokensRemoved,undefined)
+  const expected=Math.max(0,meter.estimateMessage({content:[{type:'text',text:fullOut.content[0].text}]})-meter.estimateMessage({content:[{type:'text',text:out.content[0].text}]}))
+  assert.equal(m.tokensRemoved,expected)
+  assert.ok(m.charsRemoved>0)
+  agent.session.snapshotEvents().push({type:'assistant/message',data:{usage:{inputTokens:11,outputTokens:7,cacheReadTokens:5,cacheWriteTokens:3,totalTokens:26}}})
+  await h['agent/turn-stopping']({agent,turn:1})
+  const m2=await stats()
+  assert.deepEqual(m2.providerUsage,{inputTokens:11,outputTokens:7,cacheReadTokens:5,cacheWriteTokens:3,totalTokens:26})
+  assert.equal(m2.meteredContextTokens,321)
+  assert.equal(m2.meteredProviderTurns,1)
+})
+test('Cordis 严格上下文用 ctx.get 读取可选 tokenMeter，不触发 inject 错误',()=>{
+  const meter={estimateMessage(){return 9},measure(){return {totalTokens:12}}}
+  const strict=(m)=>new Proxy({
+    get(name){return name==='tokenMeter'?m:undefined},
+    tools:{register(){}},systemPrompt:{section(){},context(){}},on(){},
+  },{get(target,prop,receiver){
+    if(prop in target) return Reflect.get(target,prop,receiver)
+    throw new Error(`cannot get property "${String(prop)}" without inject`)
+  }})
+  assert.doesNotThrow(()=>apply(strict(undefined)))
+  assert.doesNotThrow(()=>apply(strict(meter)))
 })
 
+test('批量读取限制正文总量并对临时失败降低并发',async()=>{
+  const previous=configureHostConcurrency(8)
+  try{
+    const sizes=[],agent={},paths=Array.from({length:8},(_,i)=>`${i}.txt`)
+    const tools={async execute({calls,maxParallelToolCalls}){
+      sizes.push(maxParallelToolCalls)
+      return {results:calls.map((c,i)=>({callId:c.id,result:sizes.length===1 && i===0 ? {isError:true,error:{info:{code:'EBUSY'}}}:{content:[{type:'text',text:'a'.repeat(5000)}]}}))}
+    }}
+    for(let i=0;i<2;i++){
+      const report=JSON.parse(await batch(tools,{paths},{agent}))
+      assert.ok(report.results.every(r=>r.clipped && r.text.length===2000))
+      assert.equal(report.hostLimit,8)
+    }
+    assert.deepEqual(sizes,[8,1,4])
+  }finally{configureHostConcurrency(previous)}
+})
+test('宿主工具并发由插件全局限流跨代理生效并支持取消排队',async()=>{
+  const previous=configureHostConcurrency(2)
+  try{
+    const handlers=[]
+    for(let i=0;i<2;i++)registerHostConcurrency({on(name,fn){if(name==='tools/execute')handlers.push(fn)}})
+    let active=0,peak=0
+    const run=(exec,delay=20,index=0)=>handlers[index](exec,async()=>{
+      active++;peak=Math.max(peak,active)
+      try{await new Promise(resolve=>setTimeout(resolve,delay));return {ok:true,name:exec.name}}
+      finally{active--}
+    })
+    const results=await Promise.all(Array.from({length:6},(_,i)=>run({name:'read',callId:`c${i}`,agent:{}},20,i%2)))
+    assert.equal(results.length,6);assert.equal(peak,2);assert.equal(hostConcurrencyLimit(),2)
+    assert.equal((await run({name:'flow_read',callId:'flow-skip',agent:{}},0)).ok,true)
+    const first=run({name:'read',callId:'c0',agent:{}},80)
+    const queued=run({name:'read',callId:'c1',agent:{}},80,1)
+    const controller=new AbortController()
+    const aborted=handlers[1]({name:'read',callId:'c2',agent:{},signal:controller.signal},async()=>{throw Error('must not run')})
+    setTimeout(()=>controller.abort(),10)
+    await assert.rejects(aborted,/abort/i)
+    await Promise.all([first,queued])
+    assert.equal(active,0)
+  }finally{configureHostConcurrency(previous)}
+})
+test('宿主流式桥下单次 progressive 读取流式发布各项并返回全部结果',async()=>{
+  const previous=configureHostConcurrency(8)
+  const hadBridge=HOST_STREAM_BRIDGE_KEY in globalThis
+  const savedBridge=globalThis[HOST_STREAM_BRIDGE_KEY]
+  const events=[]
+  let finished=false
+  globalThis[HOST_STREAM_BRIDGE_KEY]={version:2,streaming:true,publish(agent,callId,event){events.push({agent,callId,event,beforeResolve:!finished})}}
+  try{
+    const registered={},agent={}
+    const tools={
+      register(tool){registered[tool.name]=tool},
+      async execute({calls:[call]}){
+        const path=JSON.parse(call.arguments).file_path
+        await new Promise(resolve=>setTimeout(resolve,path==='slow.js'?80:5))
+        return {results:[{callId:call.id,result:{content:[{type:'text',text:`${path}\n(End of file - total 1 lines)`}]}}]}
+      }
+    }
+    registerWorkflow({tools})
+    const raw=await registered.flow_read.execute({paths:['slow.js','fast.js'],progressive:true},{agent,callId:'host-stream-call'})
+    finished=true
+    const report=JSON.parse(raw)
+    assert.equal(report.streamed,true);assert.equal(report.status,'done');assert.equal(report.total,2)
+    assert.equal(report.remaining,0);assert.equal(report.cursor,undefined);assert.equal(report.continuation,undefined)
+    assert.deepEqual(report.results.map(row=>row.path).sort(),['fast.js','slow.js'])
+    assert.deepEqual(events.map(entry=>entry.event.item.path),['fast.js','slow.js'])
+    assert.ok(events.every(entry=>entry.callId==='host-stream-call'&&entry.beforeResolve&&entry.event.type==='item'))
+    assert.deepEqual(events.map(entry=>entry.event.remaining),[1,0])
+  }finally{
+    if(hadBridge)globalThis[HOST_STREAM_BRIDGE_KEY]=savedBridge
+    else delete globalThis[HOST_STREAM_BRIDGE_KEY]
+    configureHostConcurrency(previous)
+  }
+})
+test('flow_read 直接读取 Ruby 和 PHP 主文件时自动返回本地静态依赖',async()=>{
+ for(const [main,child,source] of [
+  ['ruby_main.rb','ruby_item.rb',"require_relative 'ruby_item'"],
+  ['php_main.php','php_item.php',"<?php require __DIR__ . '/php_item.php';"],
+ ]){
+  const registered={},seen=[]
+  const tools={
+   register(tool){registered[tool.name]=tool},
+   async execute({calls}){
+    return {results:await Promise.all(calls.map(async call=>{
+     const path=JSON.parse(call.arguments).file_path
+     seen.push(path)
+     const text=path===main?source:'// dependency fixture'
+     return {callId:call.id,result:{content:[{type:'text',text:`<path>${path}</path>\n<type>file</type>\n<content>\n1: ${text}\n(End of file - total 1 lines)\n</content>`}]}}
+    }))}
+   }
+  }
+  registerWorkflow({tools})
+  const report=JSON.parse(await registered.flow_read.execute({paths:[main]},{agent:{}}))
+  assert.deepEqual(seen,[main,child],main)
+  assert.deepEqual(report.results.map(row=>row.path),[main,child],main)
+  assert.equal(report.results[1].ok,true,main)
+ }
+})
 test('追问保留文件、待验证状态和当前任务，压缩后摘要同步更新',async t=>{
   const {agent,h,step,tool,stats}=fixture(t)
   await step(1,'修复布局')
@@ -476,7 +895,7 @@ test('不同任务的备注在自动恢复和显式加载时都隔离',async t=>
   await step(1,'调整搜索框宽度',2)
   await tool('edit',{file_path:'search.css'})
   const r=boot()
-  const text=(await r.step(1,'继续',3)).messages[0].content[1].text
+  const text=contextText(await r.step(1,'继续',3))
   assert.match(text,/搜索框/)
   assert.doesNotMatch(text,/导出页面/)
   assert.doesNotMatch(await r.h.flow_progress({action:'load'},{agent}),/导出页面/)
@@ -509,7 +928,7 @@ test('主记录损坏时从上一份检查点恢复，清除后不再读出旧�
   assert.deepEqual((await recovered.stats()).task.files,['layout.css'])
   await recovered.j.flush(agent)
   assert.equal(JSON.parse(readFileSync(join(dir,main))).pending,1)
-  await recovered.h.flow_progress({action:'clear'},{agent})
+  await recovered.h.flow_progress({action:'clear',scope:'workspace'},{agent})
   assert.deepEqual(readdirSync(dir),[])
   assert.equal((await boot().stats()).pending,0)
 })
@@ -555,8 +974,10 @@ test('切换任务后不预读旧文件，恢复上个任务时正确找回备�
   await h.flow_progress({action:'save',note:'搜索待检查'},{agent})
   const r=boot()
   const res=await r.step(1,'回到上一个任务，继续',3)
-  assert.match(res.messages[0].content.at(-1).text,/导出待检查/)
-  assert.doesNotMatch(res.messages[0].content.at(-1).text,/搜索待检查/)
+  assert.equal(res.messages[0].content.length,1)
+  const restored=contextText(res)
+  assert.match(restored,/导出待检查/)
+  assert.doesNotMatch(restored,/搜索待检查/)
   assert.equal((await r.stats()).pending,1)
   await r.step(1,'回到上一个任务',4)
   assert.match(await r.h.flow_progress({action:'load'},{agent}),/搜索待检查/)
@@ -599,7 +1020,7 @@ test('多实例清除后旧实例不能把进度写回来，并行编辑在磁�
   await tool('edit',{file_path:'deleted.js'})
   const other=boot()
   await other.stats()
-  await h.flow_progress({action:'clear'},{agent})
+  await h.flow_progress({action:'clear',scope:'workspace'},{agent})
   await other.tool('read',{file_path:'now.js'})
   await other.j.flush(agent)
   assert.deepEqual((await boot().stats()).task.files,[])
@@ -726,7 +1147,7 @@ test('清除进度后晚到的操作不重新写入',async t=>{
   await tool('edit',{file_path:'home.js'})
   const exec={agent,name:'edit',arguments:{file_path:'late.js'}}
   await h['tools/pre-execute'](exec,async()=>({kind:'allow'}))
-  await h.flow_progress({action:'clear'},{agent})
+  await h.flow_progress({action:'clear',scope:'workspace'},{agent})
   await h['tools/post-execute'](exec,{content:[]},async()=>({kind:'accept'}))
   assert.equal((await stats()).pending,0)
   assert.deepEqual(readdirSync(dir),[])
@@ -742,8 +1163,9 @@ test('跨重启追问带明确文件时同时保留历史和新正文',async t=>
   const messages=[{role:'user',source:{kind:'user'},content:[{type:'text',text:'检查 home.js'}]}]
   const result=await hooks['agent/pre-step']({agent,turn:2,step:1,messages},async()=>({kind:'enter',messages}))
   await journal.flush(agent)
-  assert.match(result.messages[0].content[1].text,/修复文件/)
-  assert.match(result.messages[0].content[2].text,/fresh text/)
+  assert.match(contextText(result),/修复文件/)
+  assert.match(contextText(result),/fresh text/)
+  assert.equal(result.messages[0].content.length,1)
 })
 
 test('整批失败不标记成功，首轮小窗口不预读',async t=>{
@@ -758,17 +1180,24 @@ test('整批失败不标记成功，首轮小窗口不预读',async t=>{
   assert.equal(calls,0)
 })
 test('历史任务数量有上限，切换后不会把已淘汰的旧结果写入当前任务',async t=>{
-  const {step,tool,h,agent,stats}=fixture(t)
-  await step(1,'修改首页')
-  await tool('edit',{file_path:'home.js'})
-  const exec={agent,name:'edit',arguments:{file_path:'late.js'}}
-  await h['tools/pre-execute'](exec,async()=>({kind:'allow'}))
-  for(let n=2;n<=15;n++) await step(1,'新任务 '+n,n)
-  await h['tools/post-execute'](exec,{content:[]},async()=>({kind:'accept'}))
-  const state=await stats()
-  assert.equal(state.archivedTasks,12)
-  assert.equal(state.task.turn,15)
-  assert.equal(state.pending,0)
+  const previous=process.env.DSH_FLOW_MAX_HISTORY
+  process.env.DSH_FLOW_MAX_HISTORY='12'
+  try{
+    const {step,tool,h,agent,stats}=fixture(t)
+    await step(1,'修改首页')
+    await tool('edit',{file_path:'home.js'})
+    const exec={agent,name:'edit',arguments:{file_path:'late.js'}}
+    await h['tools/pre-execute'](exec,async()=>({kind:'allow'}))
+    for(let n=2;n<=15;n++) await step(1,'新任务 '+n,n)
+    await h['tools/post-execute'](exec,{content:[]},async()=>({kind:'accept'}))
+    const state=await stats()
+    assert.equal(state.archivedTasks,12)
+    assert.equal(state.task.turn,15)
+    assert.equal(state.pending,0)
+  }finally{
+    if(previous===undefined)delete process.env.DSH_FLOW_MAX_HISTORY
+    else process.env.DSH_FLOW_MAX_HISTORY=previous
+  }
 })
 
 test('否定指令在无路径推断和速读入口同样生效',async()=>{
@@ -786,11 +1215,120 @@ test('同名文件跨目录时限定测试不能误清另一目录修改',async 
   assert.equal((await stats()).pending,1)
 })
 
-import {begin,encode,observe,predict,invalidate,memory} from './engine.js'
+import {begin,encode,observe,predict,invalidate,memory,allocate} from './engine.js'
 const mockRead=fn=>({async execute({calls}){return {results:await Promise.all(calls.map(async c=>({callId:c.id,result:{content:[{type:'text',text:await fn(JSON.parse(c.arguments))}]}})))}}})
+const contextTexts=r=>r.messages.filter(m=>m.source?.kind==='dsh-flow')
+const contextText=r=>contextTexts(r).flatMap(m=>m.content.filter(x=>x?.type==='text').map(x=>x.text)).join('\n')
 const ask=(agent,text)=>{const messages=[{source:{kind:'user'},role:'user',content:[{type:'text',text}]}];return [{messages,agent},{kind:'enter',messages}]}
+function runtimeCandidates(envName,name){
+ const win=process.platform==='win32',exe=win?`${name}.exe`:name
+ const candidates=[process.env[envName],exe]
+ if(win){
+  const program=join(homedir(),'AppData','Local','Programs')
+  const app=name==='ruby'?'Ruby':'PHP'
+  candidates.push(join(program,app,exe==='ruby.exe'?'bin':'',exe))
+  candidates.push(join(homedir(),'scoop','apps',name,'current',...(name==='ruby'?['bin']:[]),exe))
+  const drive=process.env.SystemDrive??'C:'
+  const root=`${drive}\\`
+  try{
+   for(const entry of readdirSync(root,{withFileTypes:true})){
+    if(!entry.isDirectory())continue
+    if(name==='ruby'&&/^ruby.*$/i.test(entry.name))candidates.push(join(root,entry.name,'bin',exe))
+    if(name==='php'&&/^php.*$/i.test(entry.name))candidates.push(join(root,entry.name,exe))
+   }
+  }catch{}
+ }else{
+  candidates.push(name==='ruby'?join(homedir(),'.rbenv','shims',exe):'/usr/local/bin/php')
+ }
+ return [...new Set(candidates.filter(Boolean))]
+}
+async function findRuntime(envName,name,args){
+ for(const candidate of runtimeCandidates(envName,name)){
+  if(candidate!==name&&!existsSync(candidate))continue
+  try{await promisify(execFile)(candidate,args);return candidate}catch{}
+ }
+}
 const end='\n(End of file - total 42 lines)'
 const source=Array.from({length:42},(_,i)=>`${i+1}: const v${i} = ${i}`).join('\n')+end
+
+test('显式 limit 的完整同文结果仍执行全局去重',async()=>{
+ const text=`1: ${'same content '.repeat(24)}\n(End of file - total 1 lines)`
+ const report=JSON.parse(await batch(mockRead(()=>text),{paths:['a.js','b.js'],limit:200},{agent:{}},16000))
+ assert.equal(report.results[0].text,text)
+ assert.equal(report.results[1].sameTextAs,'a.js')
+})
+test('批量长同文在上下文预算裁剪前折叠为引用',async()=>{
+ const text=`1: ${'same content '.repeat(180)}\n(End of file - total 1 lines)`
+ const report=JSON.parse(await batch(mockRead(()=>text),{paths:['qa01.js','qa09.js'],limit:200},{agent:{}},1600))
+ assert.equal(report.results[0].path,'qa01.js')
+ assert.equal(report.results[0].clipped,true)
+ assert.equal(report.results[1].sameTextAs,'qa01.js')
+ assert.equal(report.results[1].text,undefined)
+})
+test('连续 offset 页覆盖全文后建立基准并复用长文件副本',async()=>{
+ const agent={},lines=Array.from({length:322},(_,i)=>`${i+1}: const row${i+1} = ${i+1}`)
+ const tools=mockRead(({file_path,offset=1,limit=80})=>{
+  const end=Math.min(offset+limit-1,lines.length)
+  const body=lines.slice(offset-1,end).join('\n')
+  return end===lines.length?`${body}\n(End of file - total ${lines.length} lines)`:
+   `${body}\n(Showing lines ${offset}-${end} of ${lines.length}. Use offset=${end+1} to continue.)`
+ })
+ begin(agent,1,true)
+ for(let offset=1;offset<=lines.length;offset+=40)
+  await batch(tools,{paths:['paged.js'],offset,limit:40},{agent},20000)
+ assert.equal(memory(agent).anchors.get('paged.js')?.text.endsWith(`(End of file - total ${lines.length} lines)`),true)
+ begin(agent,2,true)
+ const copy=JSON.parse(await completeRead(tools,{paths:['paged-copy.js']},{agent},60000))
+ assert.equal(copy.results[0].reuse,'paged.js')
+})
+test('flow_read 复用超出默认预算的已交付分页全文，差异或脱敏时只返回预算内正文',async()=>{
+ const registered={},agent={},reads=[]
+ const lines=Array.from({length:322},(_,i)=>`${i+1}: // row ${i+1} ${'abcdefghij'.repeat(7)}`)
+ const tools={register:tool=>{registered[tool.name]=tool},...mockRead(({file_path,offset=1,limit=80})=>{
+  reads.push({file_path,offset})
+  const end=Math.min(offset+limit-1,lines.length)
+  const body=lines.slice(offset-1,end).map((line,i)=>{
+   if(file_path==='changed.js'&&offset+i===230)return line.replace('abcdefghij','changed')
+   if(file_path==='redacted.js'&&offset+i===280)return `280: const api_key = 'fake_secret_for_test_only_343'`
+   return line
+  }).join('\n')
+  return end===lines.length?`${body}\n\n(End of file - total ${lines.length} lines)`:
+   `${body}\n\n(Showing lines ${offset}-${end} of ${lines.length}. Use offset=${end+1} to continue.)`
+ })}
+ registerWorkflow({tools})
+ let step=0
+ const read=async args=>{begin(agent,++step);return JSON.parse(await registered.flow_read.execute(args,{agent})).results[0]}
+ const base=await read({paths:['before-base.js']})
+ assert.equal(base.clipped,true)
+ assert.ok(base.text.length<=16000)
+ assert.equal(memory(agent).anchors.has('before-base.js'),false)
+ for(let offset=1;offset<=lines.length;offset+=40){
+  const row=await read({paths:['paged.js'],offset,limit:40})
+  assert.match(row.text,new RegExp(`^${offset}: `))
+ }
+ assert.ok(memory(agent).anchors.get('paged.js').text.length>16000)
+ const copy=await read({paths:['paged-copy.js']})
+ assert.equal(copy.reuse,'paged.js')
+ assert.equal(copy.text,undefined)
+ assert.equal(copy.clipped,false)
+ for(const path of ['changed.js','redacted.js']){
+  const row=await read({paths:[path]})
+  if(path==='changed.js')assert.ok(reads.some(r=>r.file_path===path&&r.offset===row.nextLine))
+  else assert.equal(reads.some(r=>r.file_path===path&&r.offset===row.nextLine),false)
+  assert.equal(row.reuse,undefined)
+  assert.equal(row.clipped,true)
+  assert.equal(row.text,base.text)
+  assert.equal(row.nextLine,base.nextLine)
+  assert.equal(memory(agent).anchors.has(path),false)
+ }
+})
+test('预算裁剪按完整行返回绝对下一行号',()=>{
+ const row={path:'paged.js',ok:true,clipped:true,text:Array.from({length:200},(_,i)=>`${i+1}: ${'row '.repeat(8)}`).join('\n')}
+ allocate([row],1200)
+ const last=Number([...row.text.matchAll(/(?:^|\n)(\d+): /g)].at(-1)[1])
+ assert.equal(row.resumeLine,last+1)
+ assert.ok(!row.text.endsWith('row'))
+})
 
 test('只禁止写入仍可读，禁止读取优先',()=>{
   for(const s of ['读取 a.py，不要修改','分析 a.py 如何工作'])assert.deepEqual(requestedFiles(s),['a.py'])
@@ -809,13 +1347,59 @@ test('并发交叠只合并同一调度上下文，保留结果顺序',async()=>
 })
 test('指定函数的截断片段保留目标和偏移',async()=>{
   const a={},tools=mockRead(()=>('x'.repeat(7000)+'\nfunction login(){}\n'))
-  const msg=(await prefetch(tools,...ask(a,'分析 a.js 里的函数 login'))).messages[0].content[1].text
+  const msg=contextText(await prefetch(tools,...ask(a,'分析 a.js 里的函数 login')))
   assert.match(msg,/function login/);assert.match(msg,/startChar/)
 })
-test('依赖按需预取，跳过敏感路径和目录外文件',async()=>{
-  const seen=[],tools=mockRead(({file_path:p})=>{seen.push(p);return `import './b.js'\nimport './config.js'\nimport '../../c.js'`})
+test('依赖按需预取，跳过敏感路径和目录外文件但保留普通配置文件',async()=>{
+  const seen=[],tools=mockRead(({file_path:p})=>{seen.push(p);return `import './b.js'\nimport './config.js'\nimport './secrets.js'\nimport '../../c.js'`})
   await prefetch(tools,...ask({},'分析 src/a.js 的依赖'))
-  assert.deepEqual(seen,['src/a.js','src/b.js'])
+  assert.deepEqual(seen,['src/a.js','src/b.js','src/config.js'])
+})
+test('敏感分类只拦截明确凭据文件，不误伤 config/settings/env 命名的源码与模板',()=>{
+  for(const p of ['src/config.ts','src/settings.js','env.js','src/auth/login.ts','src/tokens.ts','.env.example','credentials.example.json','config/settings/env'])
+    assert.equal(isBlockedPath(p),false,p)
+  for(const p of ['.env','config/.env.local','keys/server.pem','deploy/id_rsa','docs/secrets.js','config/credentials.json','.aws/credentials','service-account-prod.json','terraform.tfstate','.npmrc','src/passwords.json'])
+    assert.equal(isBlockedPath(p),true,p)
+})
+test('任意命名文件中的密钥内容在输出前脱敏，普通配置内容保持原样',async()=>{
+  const normal='export const settings = { theme: "dark", retries: 3 }\n'
+  const leak='export const value = 1\nconst apiKey = "sk-live-1234567890abcdef"\nconst db = "postgres://user:topsecret@db/app"\n'
+  assert.equal(containsSecretContent(normal),false)
+  assert.equal(containsSecretContent(leak),true)
+  const clean=sanitizeContent(leak)
+  assert.doesNotMatch(clean,/sk-live-1234567890abcdef|topsecret/)
+  assert.match(clean,/\[敏感内容已脱敏\]/)
+  const configTools=mockRead(({file_path:p})=>p==='config/settings.json'?normal:leak)
+  const configResult=JSON.parse(await batch(configTools,{paths:['config/settings.json']},{}))
+  assert.equal(configResult.results[0].ok,true)
+  assert.equal(configResult.results[0].redacted,undefined)
+  assert.match(configResult.results[0].text,/theme: "dark"/)
+  const leakResult=JSON.parse(await batch(mockRead(()=>leak),{paths:['src/anything-data.txt']},{}))
+  assert.equal(leakResult.results[0].redacted,true)
+  assert.doesNotMatch(leakResult.results[0].text,/sk-live-1234567890abcdef|topsecret/)
+  const prefetched=await prefetch(mockRead(()=>leak),...ask({},'分析 src/anything-data.txt'))
+  assert.doesNotMatch(contextText(prefetched),/sk-live-1234567890abcdef/)
+})
+test('批读跳过明确凭据文件而不追求底层读取，普通配置文件仍可读取',async()=>{
+  const seen=[],result=JSON.parse(await batch(mockRead(({file_path:p})=>{seen.push(p);return 'theme=dark'}),
+    {paths:['config/settings.json','.env','keys/server.pem']},{}))
+  assert.deepEqual(seen,['config/settings.json'])
+  assert.equal(result.results[0].ok,true)
+  assert.equal(result.results[1].ok,false)
+  assert.equal(result.results[1].sensitive,true)
+  assert.equal(result.results[2].sensitive,true)
+})
+test('运行时追踪保留普通 config/settings 文件并过滤无关键词凭据文件',()=>{
+  assert.equal(normalizeTracePath('/repo','/repo/src/config.ts'),'src/config.ts')
+  assert.equal(normalizeTracePath('/repo','/repo/src/settings.json'),'src/settings.json')
+  assert.equal(normalizeTracePath('/repo','/repo/.env.example'),undefined)
+  assert.equal(normalizeTracePath('/repo','/repo/config/credentials.json'),undefined)
+  assert.equal(normalizeTracePath('/repo','/repo/deploy/id_rsa'),undefined)
+})
+test('显式请求允许普通配置文件但拒绝真正凭据文件',()=>{
+  assert.deepEqual(requestedFiles('分析 config/settings.json 和 env.js'),['config/settings.json','env.js'])
+  assert.deepEqual(requestedFiles('分析 .env 和 config/settings.json'),['config/settings.json'])
+  assert.deepEqual(requestedFiles('分析 credentials.json 和 config/settings.json'),[])
 })
 test('访问序列学习限定在当前任务',()=>{
   const a={};for(const p of ['a.js','b.js','a.js','b.js'])observe(a,p,'')
@@ -862,6 +1446,61 @@ test('指定行号从附近预取，要求重取时不返回相同内容引用',
   const agent={};await prefetch(tools,...ask(agent,'检查 a.js 第 880 行'))
   const result=JSON.parse(await batch(tools,{paths:['a.js','b.js'],offset:1},{agent}))
   assert.deepEqual(offsets,[860,1,1]);assert.ok(result.results.every(x=>x.text===source))
+})
+test('不输入读取指令或文件名也能按标识符和自然提问自动预取',async()=>{
+  const reads=[],greps=[]
+  const tools={async execute({calls}){
+    return {results:calls.map(c=>{
+      const args=JSON.parse(c.arguments)
+      if(c.name==='grep'){
+        greps.push(args.pattern)
+        return {callId:c.id,result:{value:{matches:[{path:'calc.js',lineNumber:1,line:'export function cartTotal(){}'}]}}}
+      }
+      if(c.name==='glob')return {callId:c.id,result:{value:{paths:['calc.js']}}}
+      reads.push(args.file_path)
+      return {callId:c.id,result:{content:[{type:'text',text:source}]}}
+    })}
+  }}
+  const agent={}
+  const result=await prefetch(tools,...ask(agent,'cartTotal 是怎么实现的？'))
+  assert.deepEqual(greps,['\\bcartTotal\\b'])
+  assert.deepEqual(reads,['calc.js'])
+  assert.match(contextText(result),/const v0/)
+  reads.length=0
+  await prefetch(tools,...ask(agent,'写一首关于秋天的短诗'))
+  assert.deepEqual(reads,[])
+})
+test('自然提问无需修复命令前缀也会按页面关键词预取唯一文件',async()=>{
+  const reads=[];const paths=['src/LoginPage.tsx']
+  const tools={async execute({calls}){
+    return {results:calls.map(c=>{
+      const args=JSON.parse(c.arguments)
+      if(c.name==='glob')return {callId:c.id,result:{value:{paths}}}
+      if(c.name==='read'){
+        reads.push(args.file_path)
+        return {callId:c.id,result:{content:[{type:'text',text:source}]}}
+      }
+      return {callId:c.id,result:{value:{paths:[]}}}
+    })}
+  }}
+  await prefetch(tools,...ask({},'登录页面为什么点击没反应'))
+  assert.deepEqual(reads,['src/LoginPage.tsx'])
+})
+test('小型根目录项目按问题意图自动预取根源码文件',async()=>{
+  const reads=[]
+  const tools={async execute({calls}){
+    return {results:calls.map(c=>{
+      const args=JSON.parse(c.arguments)
+      if(c.name==='glob')return {callId:c.id,result:{value:{paths:['math.js','calc.js','calc.test.js']}}}
+      if(c.name==='read'){
+        reads.push(args.file_path)
+        return {callId:c.id,result:{content:[{type:'text',text:source}]}}
+      }
+      return {callId:c.id,result:{value:{matches:[]}}}
+    })}
+  }}
+  await prefetch(tools,...ask({},'这个项目为什么测试失败'))
+  assert.deepEqual(reads,['math.js','calc.js','calc.test.js'])
 })
 test('无路径修复任务只预取唯一匹配，歧义和否定都跳过',async()=>{
   for(const paths of [['src/LoginPage.tsx'],['admin/login.js','shop/login.js']]){
@@ -984,6 +1623,32 @@ test('同一批次近似文件增量去重且指定 limit 时可强制获得全�
     else {assert.equal(r.results[1].base,'a.js');assert.ok(r.charsRemoved>300)}
   }
 })
+test('没有实际压缩时不调用 token meter',async()=>{
+  let calls=0
+  configureTokenMeter({estimateMessage(){calls++;return 1}})
+  try{
+    const report=JSON.parse(await batch(mockRead(()=> 'short text'),{paths:['a.txt']},{agent:{}}))
+    assert.equal(report.charsRemoved,0)
+    assert.equal(calls,0)
+  }finally{configureTokenMeter(undefined)}
+})
+test('完整 flow_read 首次建立 anchor，后续完整读取返回 reuse',async()=>{
+  const agent={},tools=mockRead(()=>source)
+  begin(agent,1,true)
+  const first=JSON.parse(await completeRead(tools,{paths:['a.js']},{agent},16000))
+  assert.equal(first.results[0].text,source)
+  begin(agent,2)
+  const second=JSON.parse(await completeRead(tools,{paths:['a.js']},{agent},16000))
+  assert.equal(second.results[0].reuse,'a.js')
+  assert.ok(second.charsRemoved>0)
+})
+test('正文 hash 索引支持跨路径复用并随 anchor 清理',()=>{
+  const agent={},text=source
+  begin(agent,1,true);assert.equal(encode(agent,'A.js',text),undefined)
+  begin(agent,2);assert.equal(encode(agent,'B.js',text).reuse,'A.js')
+  invalidate(agent)
+  assert.equal(memory(agent).anchorHashes.size,0)
+})
 test('完整文件仅一行变化时直接给出准确行号和前后值',()=>{
   const a={};begin(a,1,true);encode(a,'a.txt',source);begin(a,2)
   const d=encode(a,'b.txt',source.replace('v35','other'))
@@ -1003,15 +1668,26 @@ test('依赖队列有空位时高优先级先于预测文件',async()=>{
  const jobs=[schedule(a,1,1,null,()=>gate.promise),schedule(a,1,3,null,()=>order.push(3)),schedule(a,1,0,null,()=>order.push(0))]
  gate.resolve();await Promise.all(jobs);assert.deepEqual(order,[0,3])
 })
+test('低并发重试不会堵住仍可运行的普通读取',async()=>{
+ const a={},gate=Promise.withResolvers(),order=[]
+ const running=schedule(a,8,0,null,()=>gate.promise)
+ await Promise.resolve()
+ const retry=schedule(a,1,0,null,async()=>{order.push('retry')})
+ const normal=schedule(a,8,3,null,async()=>{order.push('normal')})
+ await Promise.resolve()
+ assert.deepEqual(order,['normal'])
+ gate.resolve();await Promise.all([running,retry,normal])
+ assert.deepEqual(order,['normal','retry'])
+})
 test('并发流水线快项提前返回，最终结果保留输入顺序',async()=>{
  const agent={},gate=Promise.withResolvers(),seen=[]
  const r=await batch(mockRead(async({file_path:p})=>{if(p==='slow')await gate.promise;return p}),{paths:['slow','fast']},{agent,toolStep:{},onRead(c){seen.push(JSON.parse(c.arguments).file_path);gate.resolve()}})
  assert.deepEqual(seen,['fast','slow']);assert.deepEqual(JSON.parse(r).results.map(r=>r.text),['slow','fast'])
 })
 test('按 DSH 页脚继续查找大型文件中的函数',async()=>{
- const offsets=[];const tools=mockRead(({offset=1})=>{offsets.push(offset);return offset===401?'471: function finalValue() {return 92461}'+end:`${offset}: abc\n(Showing lines ${offset}-${offset+199} of 540. Use offset=${offset+200} to continue.)`})
+ const offsets=[];const tools=mockRead(({offset=1})=>{offsets.push(offset);return offset===401?'471: function finalValue() {return 92461}'+end:`${Array.from({length:200},(_,i)=>`${offset+i}: abc`).join('\n')}\n(Showing lines ${offset}-${offset+199} of 540. Use offset=${offset+200} to continue.)`})
  const r=await prefetch(tools,...ask({},'分析 huge.js 的函数 finalValue'))
- assert.deepEqual(offsets,[1,201,401]);assert.match(r.messages[0].content[1].text,/92461/)
+ assert.deepEqual(offsets,[1,201,401]);assert.match(contextText(r),/92461/)
 })
 test('完整读取大型文件按上下文预算分页并合并全部可读片段',async()=>{
  const offsets=[],agent={},tools=mockRead(({offset=1})=>{
@@ -1020,7 +1696,7 @@ test('完整读取大型文件按上下文预算分页并合并全部可读片�
    (endLine===2000?'\n(End of file - total 2000 lines)':`\n(Showing lines ${offset}-${endLine} of 2000. Use offset=${endLine+1} to continue.)`)
  })
  const result=await prefetch(tools,...ask(agent,'读取 huge.js 全文'))
- const report=result.messages[0].content[1].text
+ const report=contextText(result)
  assert.ok(offsets.length>6,`expected >6 pages, got ${offsets.length}`)
  assert.match(report,/2000: x/)
  assert.match(report,/End of file - total 2000 lines/)
@@ -1032,7 +1708,7 @@ test('普通分析请求遇到截断的大型文件也会在预算内自动续�
    (end===180?'\n(End of file - total 180 lines)':`\n(Showing lines ${offset}-${end} of 180. Use offset=${end+1} to continue.)`)
  })
  const result=await prefetch(tools,...ask(agent,'分析 huge.js'))
- const report=result.messages[0].content[1].text
+ const report=contextText(result)
  assert.deepEqual(offsets,[1,61,121]);assert.match(report,/180: value/)
 })
 test('flow_read 单文件默认在预算内自动续读并保留截断状态',async()=>{
@@ -1045,7 +1721,27 @@ test('flow_read 单文件默认在预算内自动续读并保留截断状态',as
  assert.deepEqual(offsets,[1,61,121]);assert.equal(report.results[0].clipped,false)
  assert.match(report.results[0].text,/180: value/)
 })
-test('多文件渐进读取先返回已经完成的文件，后续游标保持完成顺序',async()=>{
+test('分页续读依据实际末行校正跳号页脚并继续到 EOF',async()=>{
+ const offsets=[],tools=mockRead(({offset=1})=>{
+  offsets.push(offset)
+  const end=Math.min(offset+4,10)
+  const body=Array.from({length:end-offset+1},(_,i)=>`${offset+i}: row ${offset+i}`).join('\n')
+  return end===10?`${body}\n(End of file - total 10 lines)`:
+   `${body}\n(Showing lines ${offset}-${end} of 10. Use offset=${end+5} to continue.)`
+ })
+ const report=JSON.parse(await completeRead(tools,{paths:['paged.js']},{agent:{}},16000))
+ assert.deepEqual(offsets,[1,6])
+ assert.equal(report.results[0].clipped,false)
+ for(let line=1;line<=10;line++)assert.match(report.results[0].text,new RegExp(`(?:^|\\n)${line}: row ${line}(?:\\n|$)`))
+})
+test('截断页缺少续读页脚时从实际最后一行生成续读位置',async()=>{
+ const report=JSON.parse(await batch(mockRead(()=>`251: row\n(Truncated)`),{paths:['paged.js'],offset:251,limit:80},{agent:{}},16000))
+ assert.equal(report.results[0].clipped,true)
+ assert.equal(report.results[0].nextLine,252)
+ assert.equal(report.results[0].resumeLine,252)
+})
+test('多文件渐进读取先返回已经完成的文件，后续游标保持完成顺序',async t=>{
+ const oldEnv=process.env.DSH_FLOW_HOST_SINGLE_CALL;process.env.DSH_FLOW_HOST_SINGLE_CALL='0';t.after(()=>{if(oldEnv===undefined)delete process.env.DSH_FLOW_HOST_SINGLE_CALL;else process.env.DSH_FLOW_HOST_SINGLE_CALL=oldEnv})
  const registered={},agent={}
  const tools={
   register:tool=>{registered[tool.name]=tool},
@@ -1067,7 +1763,8 @@ test('多文件渐进读取先返回已经完成的文件，后续游标保持�
  const done=JSON.parse(await registered.flow_read_next.execute({cursor:first.cursor},{agent}))
  assert.equal(done.status,'done')
 })
-test('渐进读取首次调用取消及显式清理会立即中止后台读取',async()=>{
+test('渐进读取首次调用取消及显式清理会立即中止后台读取',async t=>{
+ const oldEnv=process.env.DSH_FLOW_HOST_SINGLE_CALL;process.env.DSH_FLOW_HOST_SINGLE_CALL='0';t.after(()=>{if(oldEnv===undefined)delete process.env.DSH_FLOW_HOST_SINGLE_CALL;else process.env.DSH_FLOW_HOST_SINGLE_CALL=oldEnv})
  for(const scenario of ['cancel','reset']){
   const registered={},agent={},controller=new AbortController(),aborted=[]
   const tools={
@@ -1099,6 +1796,7 @@ test('flowReadStream 逐个产出完整文件结果供宿主流式接口消费',
  assert.deepEqual(events.filter(event=>event.type==='item').map(event=>event.result.path).sort(),['fast.js','slow.js'])
 })
 test('渐进游标元数据写入检查点并可在新实例恢复未交付文件',async t=>{
+ const oldEnv=process.env.DSH_FLOW_HOST_SINGLE_CALL;process.env.DSH_FLOW_HOST_SINGLE_CALL='0';t.after(()=>{if(oldEnv===undefined)delete process.env.DSH_FLOW_HOST_SINGLE_CALL;else process.env.DSH_FLOW_HOST_SINGLE_CALL=oldEnv})
  const dir=mkdtempSync(join(tmpdir(),'flow-cursor-'));t.after(()=>rmSync(dir,{recursive:true,force:true}))
  const handlers1={},tools={register(tool){handlers1[tool.name]=tool},async execute({calls:[call]}){const path=JSON.parse(call.arguments).file_path;await new Promise(r=>setTimeout(r,path==='slow.js'?80:2));return {results:[{callId:call.id,result:{content:[{type:'text',text:`${path}\n(End of file - total 1 lines)`}]}}]}}}
  registerWorkflow({tools},{dir})
@@ -1111,6 +1809,19 @@ test('渐进游标元数据写入检查点并可在新实例恢复未交付文�
  const newAgent={session:{header:{id:'cursor-session'}}}
  const next=JSON.parse(await handlers.flow_read_next.execute({cursor:first.cursor},{agent:newAgent}))
  assert.equal(next.results[0].path,'slow.js')
+})
+test('渐进游标只在正文基准已交付后引用重复文件',async t=>{
+  const oldEnv=process.env.DSH_FLOW_HOST_SINGLE_CALL;process.env.DSH_FLOW_HOST_SINGLE_CALL='0';t.after(()=>{if(oldEnv===undefined)delete process.env.DSH_FLOW_HOST_SINGLE_CALL;else process.env.DSH_FLOW_HOST_SINGLE_CALL=oldEnv})
+  const dir=mkdtempSync(join(tmpdir(),'flow-cursor-dedup-'));t.after(()=>rmSync(dir,{recursive:true,force:true}))
+  const body=Array.from({length:30},(_,i)=>`${i+1}: same content`).join('\n')+'\n(End of file - total 30 lines)'
+  const make=()=>{
+    const handlers={},tools={register(tool){handlers[tool.name]=tool},async execute({calls}){return {results:calls.map(call=>({callId:call.id,result:{content:[{type:'text',text:body}]}}))}}}
+    registerWorkflow({tools},{dir})
+    return handlers
+  }
+  const first=JSON.parse(await make().flow_read.execute({paths:['a.js','b.js'],progressive:true},{agent:{session:{header:{id:'cursor-dedup-session'}}}}))
+  const next=JSON.parse(await make().flow_read_next.execute({cursor:first.cursor},{agent:{session:{header:{id:'cursor-dedup-session'}}}}))
+  assert.equal(next.results[0].sameTextAs,first.results[0].path)
 })
 test('函数、类、段落由行范围和内容指纹独立索引',()=>{
  const b=sections('1: class Foo {}\n2: function run() {}\n\ntext\nnext')
@@ -1302,6 +2013,62 @@ test('自动验收标志可按依赖连续执行验证并支持无新修改的�
  assert.deepEqual(calls,['node --test a.test.js','node --test b.test.js'])
  assert.deepEqual((await stats()).checklist.map(x=>x.accepted),[true,true])
 })
+
+test('多文件结构化测试没有逐文件覆盖率时不自动验收全部文件',async t=>{
+ const {agent,h,step,tool,stats}=fixture(t)
+ await step(1,'修改 a.js 和 b.js 并运行联合测试')
+ await h.flow_progress({action:'plan',items:[{
+  title:'联合验证',acceptance:'a.js 和 b.js 均有测试证据',files:['a.js','b.js'],test:true,command:'node --test all.test.js'
+ }]},{agent})
+ await tool('edit',{file_path:'a.js'})
+ await tool('edit',{file_path:'b.js'})
+ await tool('bash',{command:'node --test all.test.js'},'1 passed')
+ let state=await stats()
+ assert.deepEqual(state.task.checked??[],[])
+ assert.equal(state.pending,2)
+ await tool('bash',{command:'node --test all.test.js'},'1 passed\nTN:\nSF:a.js\nLF:10\nLH:10\nend_of_record')
+ state=await stats()
+ assert.deepEqual(state.task.checked??[],[])
+ assert.equal(state.pending,2)
+ await tool('bash',{command:'node --test all.test.js'},'1 passed\nTN:\nSF:a.js\nLF:10\nLH:10\nend_of_record\nTN:\nSF:b.js\nLF:10\nLH:10\nend_of_record')
+ state=await stats()
+ assert.deepEqual(state.task.checked.sort(),['a.js','b.js'])
+ assert.equal(state.pending,0)
+})
+
+test('文件编辑后覆盖率报告不会沿用旧的测试命令',async t=>{
+ const {agent,j,h,step,tool,stats}=fixture(t)
+ await step(1,'修改 a.js 并运行测试')
+ await h.flow_progress({action:'plan',items:[{
+  title:'验证 a.js',acceptance:'a.js 测试通过',files:['a.js'],test:true,command:'node --test a.test.js'
+ }]},{agent})
+ await tool('edit',{file_path:'a.js'})
+ await tool('bash',{command:'node --test a.test.js'},'1 passed')
+ assert.equal((await stats()).pending,0)
+ await tool('edit',{file_path:'a.js'})
+ await j.coverage(agent,'TN:\nSF:a.js\nLF:10\nLH:10\nend_of_record')
+ const state=await stats()
+ assert.deepEqual(state.task.checked??[],[])
+ assert.equal(state.pending,1)
+ assert.equal(state.task.lastTestCommand,'')
+})
+
+test('恢复进度摘要保留验收要点但省略完整证据与覆盖率明细',async t=>{
+ const {agent,h,step,tool}=fixture(t)
+ await step(1,'修复 parser.js 并运行覆盖率测试')
+ await h.flow_progress({action:'plan',items:[{
+  title:'验证 parser',acceptance:'parser.js 行覆盖率至少 80%',files:['parser.js'],test:true,
+  command:'node --test parser.test.js',coverageRequired:true,minimumCoverage:80
+ }]},{agent})
+ await tool('edit',{file_path:'parser.js'})
+ await tool('bash',{command:'node --test parser.test.js'},'1 passed\nTN:\nSF:parser.js\nLF:10\nLH:9\nend_of_record')
+ const response=await step(2,'继续')
+ const text=contextText(response)
+ assert.match(text,/parser\.js 行覆盖率至少 80%/)
+ assert.match(text,/"coverageStatus":"met"/)
+ assert.doesNotMatch(text,/"evidence"|linePercent|branchPercent|functionPercent/)
+})
+
 test('测试命令没有打印覆盖率时读取计划指定的报告文件完成验收',async t=>{
  const {agent,j,step,tool,stats,h}=fixture(t),text='修复 parser.js 并运行覆盖率测试'
  await step(1,text)
@@ -1404,5 +2171,803 @@ test('普通测试清单按目标模块定向测试证据验收，全量目标�
  assert.equal(testItem.accepted,false)
  await assert.rejects(full.j.item(full.agent,testItem.id,'accepted',['app.js']),/缺少/)
 })
+test('依赖扫描支持静态模板导入、Python 逗号与续行导入、Rust 分组导入',()=>{
+ assert.deepEqual(scanDependencies('src/a.js',"const x=()=>import(`./lazy.js`)\nconst y=require(`./req.js`)\nimport {a} from './multi.js'").sort(),['src/lazy.js','src/multi.js','src/req.js'])
+ const py=scanDependencies('pkg/app.py','import helpers.util as hu, helpers.extra\nfrom . import (\n  alpha,\n  beta as b,\n)\n"""\nimport fake\n"""')
+ assert.deepEqual(py,['pkg/helpers/util.py','pkg/helpers/extra.py','pkg/alpha.py','pkg/beta.py'])
+ const rs=scanDependencies('src/lib.rs','use crate::core::{Parser, util};\nuse super::super::top::Thing;\nuse self::inner::run;')
+ assert.deepEqual(new Set(rs),new Set(['src/core','src/core/util','src/top','src/inner/run']))
+})
+test('结构索引覆盖生成器、impl、Go struct、Ruby end 块',()=>{
+ const js=sections('class A {\n  *gen() {\n    yield 1\n  }\n  async run() {\n    return 2\n  }\n}\nasync function* flow() {\n  yield 3\n}')
+ assert.deepEqual(js.filter(x=>x.kind!=='paragraph').map(x=>[x.kind,x.name]),[['class','A'],['function','gen'],['function','run'],['function','flow']])
+ const rb=sections('class Box\n  def self.build(x)\n    if x\n      x\n    end\n  end\n\n  def value?\n    true\n  end\nend\n\nnext')
+ assert.deepEqual(rb.filter(x=>x.kind!=='paragraph').map(x=>[x.kind,x.name]),[['class','Box'],['function','build'],['function','value?']])
+ const gs=sections('type Box struct {\n  value int\n}\n\nfunc (b *Box) Get() int {\n  return b.value\n}\n\nfunc main() {}')
+ assert.deepEqual(gs.filter(x=>x.kind!=='paragraph').map(x=>[x.kind,x.name]).slice(0,2),[['class','Box'],['function','Get']])
+ const rs=sections('impl Foo {\n  fn new() -> Self {\n    Foo {}\n  }\n}\n\nfn free() {\n}')
+ assert.deepEqual(rs.filter(x=>x.kind!=='paragraph').map(x=>[x.kind,x.name]),[['class','Foo'],['function','new'],['function','free']])
+})
+test('英文 line 与 L 行号同样触发聚焦读取',async()=>{
+ for(const text of ['检查 a.js line 120','检查 a.js L120']){
+  const offsets=[],tools=mockRead(({offset})=>{offsets.push(offset);return source});const agent={}
+  await prefetch(tools,...ask(agent,text));assert.equal(offsets[0],100)
+ }
+})
+test('验证识别 Maven、dotnet、RSpec、Mocha、PHPUnit 输出并优先报失败',()=>{
+ const check=text=>verification({name:'bash',arguments:{command:'npm test'}},{content:[{text}],value:{exitCode:0}})
+ assert.equal(check('Tests run: 3, Failures: 0, Errors: 0, Skipped: 0\n[INFO] BUILD SUCCESS'),'passed')
+ assert.equal(check('Tests run: 3, Failures: 1, Errors: 0, Skipped: 0'),'failed')
+ assert.equal(check('Passed!  - Failed: 0, Passed: 5, Skipped: 0, Total: 5, Duration: 12 ms'),'passed')
+ assert.equal(check('Failed!  - Failed: 1, Passed: 4, Skipped: 0, Total: 5'),'failed')
+ assert.equal(check('3 examples, 0 failures'),'passed')
+ assert.equal(check('3 examples, 1 failure'),'failed')
+ assert.equal(check('3 passing (20ms)'),'passed')
+ assert.equal(check('3 passing\n1 failing'),'failed')
+ assert.equal(check('OK (3 tests, 5 assertions)'),'passed')
+ assert.equal(check('FAILURES!\nTests: 2, Assertions: 2, Failures: 1.'),'failed')
+ assert.equal(check('OK (0 tests, 0 assertions)'),'unknown')
+})
+test('覆盖率解析支持 Go coverprofile、Cobertura 方法函数覆盖与 ANSI 文本表',()=>{
+ const go=['mode: set','example.com/app/calc.go:10.20,12.5 2 1','example.com/app/calc.go:14.2,16.3 4 0','example.com/app/other.go:1.1,2.2 1 1'].join('\n')
+ assert.deepEqual(parseCoverage(go,['calc.go']),[{file:'calc.go',linePercent:33.33,branchPercent:null,functionPercent:null,format:'go-cover'}])
+ const xml='<coverage><packages><package><classes><class name="calc" filename="src/calc.go" line-rate="0.8" branch-rate="0.5"><methods><method name="A" line-rate="1"/><method name="B" line-rate="0"/></methods></class></classes></package></packages></coverage>'
+ assert.deepEqual(parseCoverage(xml,['src/calc.go']),[{file:'src/calc.go',linePercent:80,branchPercent:50,functionPercent:50,format:'cobertura'}])
+ const table='\x1b[2m-----------------|---------|----------|---------|---------|\x1b[0m\n\x1b[32m src/calc.js \x1b[39m |      80 |       50 |     100 |      90 |'
+ assert.deepEqual(parseCoverage(table,['src/calc.js']),[{file:'src/calc.js',linePercent:90,branchPercent:50,functionPercent:100,format:'istanbul-text'}])
+})
+test('回合结束为 Go 修改匹配并运行定向测试',async t=>{
+ const {agent,tool,step,j}=fixture(t),text='修改 pkg/a.go 并运行测试',calls=[];agent.steer=()=>{}
+ await step(1,text);const turn=startTurn(text,j.binding(agent),1);await tool('edit',{file_path:'pkg/a.go'})
+ const tools={async execute({calls:[c]}){calls.push(c);return {results:[{callId:c.id,result:c.name==='glob'?{value:{paths:['pkg/a_test.go']}}:{value:{exitCode:0},content:[{type:'text',text:'ok  example/pkg  0.01s'}]}}]}}}
+ await review(tools,j,{agent,turn:1},turn)
+ assert.equal(calls.length,2)
+ assert.equal(JSON.parse(calls[1].arguments).command,'go test ./pkg')
+})
+test('插件加载显式校验 Node.js 版本与 RegExp.escape',async()=>{
+ const { assertNodeVersion }=await import('./runtime.js')
+ assert.doesNotThrow(()=>assertNodeVersion('24.20.0',true))
+ assert.doesNotThrow(()=>assertNodeVersion('25.0.0',true))
+ assert.throws(()=>assertNodeVersion('22.23.2',false),/Node\.js 24\+/)
+ assert.throws(()=>assertNodeVersion('24.0.0',false),/缺少 RegExp\.escape/)
+ assert.throws(()=>assertNodeVersion('',true),/未知版本/)
+ const script="Object.defineProperty(process.versions,'node',{value:'22.23.2',configurable:true});import('./index.js').then(()=>{console.log('loaded');process.exit(1)}).catch(e=>{console.log(e.message);process.exit(/Node\\.js 24\\+/.test(e.message)?0:2)})"
+ const {stdout}=await promisify(execFile)(process.execPath,['--input-type=module','-e',script],{cwd:new URL('.',import.meta.url)})
+ assert.match(stdout,/dsh-flow 不支持当前 Node\.js 运行时（22\.23\.2）/)
+})
+test('显式路径触发放宽到长消息、句中路径和超过 8 个文件',async()=>{
+ const long='请帮我看看这个项目里的 src/main.ts 为什么报错 '+'背景说明'.repeat(250)
+ assert.ok(long.length>1024)
+ assert.deepEqual(requestedFiles(long),['src/main.ts'])
+ assert.deepEqual(requestedFiles('帮我分析一下：这个报错来自 src/app.py，请排查'),['src/app.py'])
+ const names=Array.from({length:12},(_,i)=>`src/f${i}.ts`)
+ assert.equal(requestedFiles(`读取 ${names.join('、')}`).length,12)
+ const seen=[],tools=mockRead(({file_path:p})=>{seen.push(p);return source})
+ await prefetch(tools,...ask({},`读取 ${names.join('、')}`))
+ assert.deepEqual([...new Set(seen)].sort(),[...names].sort())
+ assert.equal(seen.length,12)
+})
 
+test('prefetch 跨分批结果执行全局正文去重',async()=>{
+  const names=Array.from({length:12},(_,i)=>`src/duplicate-${i}.ts`)
+  const result=await prefetch(mockRead(()=>source),...ask({},`读取 ${names.join('、')}`))
+  const text=contextText(result)
+  assert.equal((text.match(/"sameTextAs"/g)||[]).length,11)
+})
+
+test('多轮历史消息只预取最新用户消息，多段文本拼接后仍触发',async()=>{
+ const old={role:'user',source:{kind:'user'},content:[{type:'text',text:'读取 old.js'}]}
+ const assistant={role:'assistant',source:{kind:'assistant'},content:[{type:'text',text:'ok'}]}
+ const latest={role:'user',source:{kind:'user'},content:[{type:'text',text:'先看下这个，'},{type:'text',text:'读取 src/new.ts'}]}
+ const seen=[],tools=mockRead(({file_path:p})=>{seen.push(p);return source})
+ const messages=[old,assistant,latest],decision={kind:'enter',messages}
+ await prefetch(tools,{messages,agent:{}},decision)
+ assert.deepEqual(seen,['src/new.ts'])
+ const lateCalls=[]
+ await prefetch({async execute(){lateCalls.push(1)}},{messages:[latest,assistant],agent:{}},{kind:'enter',messages:[latest,assistant]})
+ assert.equal(lateCalls.length,0)
+})
+test('普通读取也自动展开隐式静态依赖，显式禁止时不展开',async()=>{
+ {
+  const seen=[],tools=mockRead(({file_path:p})=>{seen.push(p);return p==='src/a.js'?"import './b.js'":'export const b=1'})
+  await prefetch(tools,...ask({},'读取 src/a.js'))
+  assert.deepEqual(seen,['src/a.js','src/b.js'])
+ }
+ {
+  const seen=[],tools=mockRead(({file_path:p})=>{seen.push(p);return p==='src/a.js'?"import './b.js'":'export const b=1'})
+  await prefetch(tools,...ask({},'只读取 src/a.js'))
+  assert.deepEqual(seen,['src/a.js'])
+ }
+})
+test('普通读取会自动展开 Ruby require_relative 与 PHP require 子文件',async()=>{
+ for(const [main,child,source] of [
+  ['ruby_main.rb','ruby_item.rb',"require_relative 'ruby_item'"],
+  ['php_main.php','php_item.php',"<?php require __DIR__ . '/php_item.php';"],
+ ]){
+  const seen=[],tools=mockRead(({file_path:path})=>{
+   seen.push(path)
+   return path===main?source:'// dependency fixture'
+  })
+  await prefetch(tools,...ask({},`读取 ${main}`))
+  assert.deepEqual(seen,[main,child],main)
+ }
+})
+test('动态导入前缀与 glob 会生成可解析候选，不误报普通字符串',()=>{
+ const deps=scanDependencies('src/a.ts',"const p=()=>import(`./locales/${lang}.json`)\nconst q=()=>import('./pages/' + name)\nimport.meta.glob('./views/*.vue')\nrequire.context('./icons', false, /\\.svg$/)\nconst text='import(\"../not-code.js\")'")
+ assert.deepEqual(new Set(deps),new Set(['src/locales/*.json','src/pages/*','src/views/*.vue','src/icons/*']))
+})
+test('扩展语言静态依赖扫描覆盖 Java、C/C++、Dart、Lua、Shell 与 Python 动态导入',()=>{
+ assert.deepEqual(new Set(scanDependencies('src/Main.java','import com.app.util.Helper;\nimport static org.junit.Assert.*;')),new Set(['com/app/util/Helper','org/junit/Assert/*']))
+ assert.deepEqual(new Set(scanDependencies('src/a.c','#include "local.h"\n#include <common.h>')),new Set(['src/local.h','common.h']))
+ assert.deepEqual(new Set(scanDependencies('lib/main.dart',"import 'src/foo.dart';\nimport 'package:app/bar.dart';\nimport 'dart:async';")),new Set(['lib/src/foo.dart','lib/bar.dart']))
+ assert.deepEqual(scanDependencies('scripts/main.lua',"local m=require('utils.math')"),['scripts/utils/math.lua'])
+ assert.deepEqual(scanDependencies('bin/run.sh','source ./env.sh'),['bin/env.sh'])
+ const py=scanDependencies('app/main.py',"importlib.import_module('pkg.mod')\n__import__('pkg.extra')")
+ assert.ok(py.includes('pkg/mod.py')&&py.includes('app/pkg/mod.py'))
+})
+test('动态导入的相对 glob 经 glob 工具解析并预取匹配文件',async()=>{
+ const reads=[],globs=[]
+ const tools={async execute({calls}){return {results:calls.map(c=>{
+  const args=JSON.parse(c.arguments)
+  if(c.name==='glob'){
+   globs.push(args.pattern)
+   return {callId:c.id,result:{value:{paths:args.pattern.includes('locales/*.json')?['src/locales/en.json','src/locales/zh.json']:[]}}}
+  }
+  reads.push(args.file_path)
+  const text=args.file_path==='src/app.ts'?'const load=(l)=>import(`./locales/${l}.json`)':'{}'
+  return {callId:c.id,result:{content:[{type:'text',text}]}}
+ })}}
+ }
+ await prefetch(tools,...ask({},'读取 src/app.ts'))
+ assert.ok(globs.some(p=>p.includes('src/locales/*.json')))
+ assert.deepEqual(reads,['src/app.ts','src/locales/en.json','src/locales/zh.json'])
+})
+test('完全动态 import 通过局部常量和路径字面量解析',()=>{
+ assert.ok(scanDependencies('src/router.js',"const pagePath = './pages/Home.js'\nimport(pagePath)").includes('src/pages/Home.js'))
+ assert.ok(scanDependencies('src/router.js',"const dir = './pages/'\nimport(dir + name)").includes('src/pages/*'))
+ const literals=scanDependencies('src/router.js',"const pages=['./views/a.vue','./views/b.vue']\nimport(pages[current])")
+ assert.ok(literals.includes('src/views/a.vue')&&literals.includes('src/views/b.vue'))
+ assert.ok(scanDependencies('src/router.js',"const page = `./pages/About.js`\nimport(`${page}`)").includes('src/pages/About.js'))
+ assert.ok(scanDependencies('src/router.js',"const prefix='./pages'\nimport(`${prefix}/Home.js`)").includes('src/pages/Home.js'))
+})
+test('无静态前缀的动态 import 回退到变量提示目录和源文件 glob',()=>{
+ const page=scanDependencies('src/router.js','import(pageName)')
+ assert.ok(page.includes('src/pages/**/*'))
+ const opaque=scanDependencies('src/router.js','import(someRuntimeValue)')
+ assert.ok(opaque.some(x=>x.startsWith('src/**/*.{')))
+ assert.ok(opaque.some(x=>x.startsWith('**/*.{')))
+ const ternary=scanDependencies('src/router.js','import(cond ? a : b)')
+ assert.ok(ternary.some(x=>x.startsWith('src/**/*.{')))
+})
+test('完全动态 import 在预取阶段经 glob 解析并受依赖上限约束',async()=>{
+ const reads=[]
+ const tools={async execute({calls}){return {results:calls.map(c=>{
+  const args=JSON.parse(c.arguments)
+  if(c.name==='glob'){
+   if(args.pattern.includes('src/pages/**/*'))return {callId:c.id,result:{value:{paths:['src/pages/Home.js','src/pages/About.js']}}}
+   return {callId:c.id,result:{value:{paths:[]}}}
+  }
+  reads.push(args.file_path)
+  return {callId:c.id,result:{content:[{type:'text',text:args.file_path==='src/router.js'?'import(pageName)':'export default 1'}]}}
+ })}}
+ }
+ await prefetch(tools,...ask({},'读取 src/router.js'))
+ assert.deepEqual(reads,['src/router.js','src/pages/About.js','src/pages/Home.js'])
+})
+test('完全动态 import 支持多级常量、对象映射和条件分支路径',()=>{
+ assert.ok(scanDependencies('src/router.js',"const base='./pages'; const part='Home.js'; const full=base+'/'+part; import(full)").includes('src/pages/Home.js'))
+ const branches=scanDependencies('src/router.js',"const flag=1; import(flag?'./pages/A.js':'./pages/B.js')")
+ assert.ok(branches.includes('src/pages/A.js')&&branches.includes('src/pages/B.js'))
+ assert.ok(!branches.some(x=>x.startsWith('src/**/*.{')))
+ const objectMap=scanDependencies('src/router.js',"const pages={home:'./pages/Home.js',about:'./pages/About.js'}; import(pages[key])")
+ assert.ok(objectMap.includes('src/pages/Home.js')&&objectMap.includes('src/pages/About.js'))
+})
+test('运行时追踪 hook 记录实际动态 import 并写入项目缓存',async()=>{
+ const project=mkdtempSync(join(tmpdir(),'flow-trace-project-'))
+ const base=mkdtempSync(join(tmpdir(),'flow-trace-base-'))
+ try{
+  mkdirSync(join(project,'src'),{recursive:true})
+  writeFileSync(join(project,'src','target.mjs'),'export const value=42\n')
+  writeFileSync(join(project,'src','router.mjs'),"const someRuntimeValue='./target.mjs'\nconst mod=await import(someRuntimeValue)\nconsole.log(mod.value)\n")
+  const hook=new URL('./runtime-trace-hook.mjs',import.meta.url).href
+  const env={...process.env,NODE_OPTIONS:`--import=${hook}`,DSH_FLOW_TRACE_BASE:base,DSH_FLOW_TRACE_ROOT:project}
+  const {stdout}=await promisify(execFile)(process.execPath,['src/router.mjs'],{cwd:project,env})
+  assert.match(stdout,/42/)
+  const trace=await loadRuntimeTrace(base,project)
+  assert.ok(trace.get('src/router.mjs')?.has('src/target.mjs'))
+ }finally{rmSync(project,{recursive:true,force:true});rmSync(base,{recursive:true,force:true})}
+})
+test('预取优先使用运行时追踪到的动态模块，不再依赖宽泛 glob',async()=>{
+ const project=mkdtempSync(join(tmpdir(),'flow-trace-consumer-'))
+ const data=mkdtempSync(join(tmpdir(),'flow-trace-data-'))
+ try{
+  configureRuntimeTrace(data)
+  const traceDir=traceRootDir(join(data,'runtime-traces'),project)
+  mkdirSync(traceDir,{recursive:true})
+  writeFileSync(join(traceDir,'trace.jsonl'),JSON.stringify({p:'src/router.js',c:'src/pages/Real.js'})+'\n')
+  const seen=[],tools={async execute({calls}){return {results:calls.map(c=>{
+   const args=JSON.parse(c.arguments)
+   if(c.name==='glob')return {callId:c.id,result:{value:{paths:[]}}}
+   seen.push(args.file_path)
+   return {callId:c.id,result:{content:[{type:'text',text:args.file_path==='src/router.js'?'import(someRuntimeValue)':'export default 1'}]}}
+  })}}
+  }
+  const agent={session:{header:{cwd:project}}}
+  const messages=[{role:'user',source:{kind:'user'},content:[{type:'text',text:'读取 src/router.js'}]}]
+  await prefetch(tools,{agent,messages},{kind:'enter',messages},{dir:data})
+  assert.deepEqual(seen,['src/router.js','src/pages/Real.js'])
+ }finally{rmSync(project,{recursive:true,force:true});rmSync(data,{recursive:true,force:true})}
+})
+test('明确限制依赖展开时忽略运行时追踪和覆盖率候选',async()=>{
+ const project=mkdtempSync(join(tmpdir(),'flow-trace-restricted-project-'))
+ const data=mkdtempSync(join(tmpdir(),'flow-trace-restricted-data-'))
+ try{
+  configureRuntimeTrace(data)
+  const traceDir=traceRootDir(join(data,'runtime-traces'),project)
+  mkdirSync(traceDir,{recursive:true})
+  writeFileSync(join(traceDir,'trace.jsonl'),JSON.stringify({p:'src/router.js',c:'src/pages/Traced.js'})+'\n')
+  const seen=[],agent={session:{header:{cwd:project}}}
+  observeCoverage(agent,['src/pages/Covered.js'])
+  const tools={async execute({calls}){return {results:calls.map(c=>{
+   const args=JSON.parse(c.arguments)
+   if(c.name==='glob')return {callId:c.id,result:{value:{paths:[]}}}
+   seen.push(args.file_path)
+   return {callId:c.id,result:{content:[{type:'text',text:'export default 1'}]}}
+  })}}}
+  const messages=[{role:'user',source:{kind:'user'},content:[{type:'text',text:'只读取 src/router.js'}]}]
+  await prefetch(tools,{agent,messages},{kind:'enter',messages},{dir:data})
+  assert.deepEqual(seen,['src/router.js'])
+ }finally{rmSync(project,{recursive:true,force:true});rmSync(data,{recursive:true,force:true})}
+})
+test('自动测试执行环境注入运行时追踪并在结束后恢复',async()=>{
+ const data=mkdtempSync(join(tmpdir(),'flow-trace-env-'))
+ try{
+  configureRuntimeTrace(data)
+  const beforeNode=process.env.NODE_OPTIONS,beforeBase=process.env.DSH_FLOW_TRACE_BASE
+  let inside
+  const result=await withRuntimeTraceEnvironment(async()=>{
+   inside={node:process.env.NODE_OPTIONS,base:process.env.DSH_FLOW_TRACE_BASE}
+   return 7
+  })
+  assert.equal(result,7)
+  assert.match(inside.node,/runtime-trace-hook\.mjs/)
+  assert.equal(inside.base,join(data,'runtime-traces'))
+  assert.equal(process.env.NODE_OPTIONS,beforeNode)
+  assert.equal(process.env.DSH_FLOW_TRACE_BASE,beforeBase)
+ }finally{rmSync(data,{recursive:true,force:true})}
+})
+test('手动 shell 工具调用注入多语言追踪环境并在执行完成后恢复',async t=>{
+ const {h,agent}=fixture(t)
+ const keys=['NODE_OPTIONS','PYTHONPATH','RUBYLIB','RUBYOPT','PHP_INI_SCAN_DIR','DSH_FLOW_TRACE_BASE','DSH_FLOW_TRACE_ROOT']
+ const before=Object.fromEntries(keys.map(key=>[key,process.env[key]]))
+ const first={agent,name:'pwsh',arguments:{command:'node --test'}}
+ const second={agent,name:'bash',arguments:{command:'python -c pass'}}
+ await h['tools/pre-execute'](first,async()=>({kind:'allow'}))
+ assert.match(process.env.NODE_OPTIONS??'',/runtime-trace-hook\.mjs/)
+ assert.match(process.env.PYTHONPATH??'',/runtime-trace[\\/]python/)
+ assert.match(process.env.RUBYLIB??'',/runtime-trace[\\/]ruby/)
+ assert.match(process.env.RUBYOPT??'',/-rdsh_flow_runtime_trace/)
+ const phpDir=(process.env.PHP_INI_SCAN_DIR??'').split(delimiter)[0]
+ assert.match(phpDir,/hook-config/)
+ assert.match(readFileSync(join(phpDir,'php.ini'),'utf8'),/runtime-trace-php\.php/)
+ await h['tools/pre-execute'](second,async()=>({kind:'allow'}))
+ await h['tools/post-execute'](first,{content:[],value:{exitCode:0}},async()=>({kind:'accept'}))
+ assert.match(process.env.NODE_OPTIONS??'',/runtime-trace-hook\.mjs/)
+ await h['tools/post-execute'](second,{content:[],value:{exitCode:0}},async()=>({kind:'accept'}))
+ for(const key of keys)assert.equal(process.env[key],before[key],key)
+})
+test('Python 运行时 hook 记录实际 import 的父子文件关系',async t=>{
+ const candidates=[process.env.DSH_FLOW_TEST_PYTHON,process.platform==='win32'?join(homedir(),'AppData','Local','Python','bin','python.exe'):null,'python','python3'].filter(Boolean)
+ let python=null
+ for(const candidate of candidates){
+  try{await promisify(execFile)(candidate,['--version']);python=candidate;break}catch{}
+ }
+ if(!python){t.skip('Python 运行时不可用');return}
+ const project=mkdtempSync(join(tmpdir(),'flow-trace-py-project-'))
+ const data=mkdtempSync(join(tmpdir(),'flow-trace-py-data-'))
+ try{
+  mkdirSync(join(project,'src'),{recursive:true})
+  writeFileSync(join(project,'src','main.py'),'import helper\nprint(helper.VALUE)\n')
+  writeFileSync(join(project,'src','helper.py'),'VALUE=7\n')
+  configureRuntimeTrace(data)
+  const release=enterRuntimeTraceEnvironment(project)
+  let stdout
+  try{({stdout}=await promisify(execFile)(python,['src/main.py'],{cwd:project}))}finally{release()}
+  assert.match(stdout,/7/)
+  const trace=await loadRuntimeTrace(join(data,'runtime-traces'),project)
+  assert.ok(trace.get('src/main.py')?.has('src/helper.py'),JSON.stringify([...trace]))
+ }finally{rmSync(project,{recursive:true,force:true});rmSync(data,{recursive:true,force:true})}
+})
+test('Ruby 运行时 hook 记录实际 require_relative 的父子文件关系',async t=>{
+ const ruby=await findRuntime('DSH_FLOW_TEST_RUBY','ruby',['-v'])
+ if(!ruby){t.skip('Ruby 运行时不可用');return}
+ const project=mkdtempSync(join(tmpdir(),'flow-trace-ruby-project-'))
+ const data=mkdtempSync(join(tmpdir(),'flow-trace-ruby-data-'))
+ try{
+  mkdirSync(join(project,'src'),{recursive:true})
+  writeFileSync(join(project,'src','main.rb'),"require_relative 'helper'\nputs DSH_HELPER_VALUE\n")
+  writeFileSync(join(project,'src','helper.rb'),'DSH_HELPER_VALUE = 7\n')
+  configureRuntimeTrace(data)
+  const release=enterRuntimeTraceEnvironment(project)
+  let stdout
+  try{({stdout}=await promisify(execFile)(ruby,['src/main.rb'],{cwd:project}))}finally{release()}
+  assert.match(stdout,/7/)
+  const trace=await loadRuntimeTrace(join(data,'runtime-traces'),project)
+  assert.ok(trace.get('src/main.rb')?.has('src/helper.rb'),JSON.stringify([...trace]))
+ }finally{rmSync(project,{recursive:true,force:true});rmSync(data,{recursive:true,force:true})}
+})
+test('PHP 运行时 hook 记录实际 include 的父子文件关系',async t=>{
+ const php=await findRuntime('DSH_FLOW_TEST_PHP','php',['-v'])
+ if(!php){t.skip('PHP 运行时不可用');return}
+ const project=mkdtempSync(join(tmpdir(),'flow-trace-php-project-'))
+ const data=mkdtempSync(join(tmpdir(),'flow-trace-php-data-'))
+ try{
+  mkdirSync(join(project,'src'),{recursive:true})
+  writeFileSync(join(project,'src','main.php'),"<?php require __DIR__ . '/helper.php'; echo dsh_helper_value();\n")
+  writeFileSync(join(project,'src','helper.php'),'<?php function dsh_helper_value(){ return 7; }\n')
+  configureRuntimeTrace(data)
+  const release=enterRuntimeTraceEnvironment(project)
+  let stdout
+  try{({stdout}=await promisify(execFile)(php,['src/main.php'],{cwd:project}))}finally{release()}
+  assert.match(stdout,/7/)
+  const trace=await loadRuntimeTrace(join(data,'runtime-traces'),project)
+  assert.ok(trace.get('src/main.php')?.has('src/helper.php'),JSON.stringify([...trace]))
+ }finally{rmSync(project,{recursive:true,force:true});rmSync(data,{recursive:true,force:true})}
+})
+test('构建清单接入 Vite 模块图并优先作为预取依赖',async()=>{
+ clearBuildManifestCache()
+ const project=mkdtempSync(join(tmpdir(),'flow-build-vite-'))
+ try{
+  mkdirSync(join(project,'dist','.vite'),{recursive:true})
+  writeFileSync(join(project,'dist','.vite','manifest.json'),JSON.stringify({
+   'src/router.ts':{file:'assets/router.js',src:'src/router.ts',dynamicImports:['src/pages/Home.tsx']},
+   'src/pages/Home.tsx':{file:'assets/Home.js',src:'src/pages/Home.tsx'},
+  }))
+  const manifests=await loadBuildManifests(project)
+  assert.deepEqual(manifests.edges.get('src/router.ts'),['src/pages/Home.tsx'])
+  const seen=[],tools={async execute({calls}){return {results:calls.map(c=>{
+   const args=JSON.parse(c.arguments)
+   if(c.name==='glob')return {callId:c.id,result:{value:{paths:[]}}}
+   seen.push(args.file_path)
+   return {callId:c.id,result:{content:[{type:'text',text:args.file_path==='src/router.ts'?'const marker=1':'export default 1'}]}}
+  })}}
+  }
+  const agent={session:{header:{cwd:project}}}
+  await prefetch(tools,...ask(agent,'读取 src/router.ts'))
+  assert.deepEqual(seen,['src/router.ts','src/pages/Home.tsx'])
+ }finally{rmSync(project,{recursive:true,force:true})}
+})
+test('构建清单接入 Rollup 模块图和 Webpack stats 的模块关系',async()=>{
+ clearBuildManifestCache()
+ const project=mkdtempSync(join(tmpdir(),'flow-build-rollup-'))
+ try{
+  mkdirSync(join(project,'dist'),{recursive:true})
+  const entry=join(project,'src','entry.js'),lazy=join(project,'src','lazy.js')
+  writeFileSync(join(project,'dist','rollup-manifest.json'),JSON.stringify({output:[
+   {fileName:'assets/entry.js',moduleIds:[entry],dynamicImports:['assets/lazy.js']},
+   {fileName:'assets/lazy.js',moduleIds:[lazy]},
+  ]}))
+  writeFileSync(join(project,'stats.json'),JSON.stringify({modules:[
+   {identifier:join(project,'src','parent.ts'),nameForCondition:join(project,'src','parent.ts')},
+   {identifier:join(project,'src','child.ts'),nameForCondition:join(project,'src','child.ts'),reasons:[
+    {moduleIdentifier:join(project,'src','parent.ts'),type:'import()'},
+   ]},
+  ]}))
+  const manifests=await loadBuildManifests(project)
+  assert.deepEqual(manifests.edges.get('src/entry.js'),['src/lazy.js'])
+  assert.deepEqual(manifests.edges.get('src/parent.ts'),['src/child.ts'])
+ }finally{rmSync(project,{recursive:true,force:true})}
+})
+test('构建清单接入 Next.js 路由清单并按路由定位源码',async()=>{
+ clearBuildManifestCache()
+ const project=mkdtempSync(join(tmpdir(),'flow-build-next-'))
+ try{
+  mkdirSync(join(project,'.next','server'),{recursive:true})
+  writeFileSync(join(project,'.next','server','pages-manifest.json'),JSON.stringify({
+   '/dashboard':'pages/dashboard.js',
+   '/settings':'pages/settings.js',
+  }))
+  writeFileSync(join(project,'.next','server','app-paths-manifest.json'),JSON.stringify({
+   '/profile/page':'app/profile/page.js',
+  }))
+  const manifests=await loadBuildManifests(project)
+  assert.ok(manifests.routes.get('/dashboard').some(pattern=>pattern.includes('src/pages/dashboard.tsx')))
+  assert.ok(manifests.routes.get('/settings').length>0)
+  assert.ok(manifests.routes.get('/profile').some(pattern=>pattern.includes('src/app/profile/page.tsx')))
+  assert.ok(manifests.routes.get('/profile').some(pattern=>pattern.includes('src/app/profile/layout.tsx')))
+  assert.ok(matchBuildRoutes(manifests.routes,'分析 /dashboard 页面').length>0)
+  assert.equal(matchBuildRoutes(manifests.routes,'分析 /dashboard-extra 页面').length,0)
+  const seen=[],tools={async execute({calls}){return {results:calls.map(c=>{
+   const args=JSON.parse(c.arguments)
+   if(c.name==='glob'){
+    const paths=args.pattern.includes('dashboard')?['src/pages/dashboard.tsx']:[]
+    return {callId:c.id,result:{value:{paths}}}
+   }
+   seen.push(args.file_path)
+   return {callId:c.id,result:{content:[{type:'text',text:'export default 1'}]}}
+  })}}
+  }
+  const agent={session:{header:{cwd:project}}}
+  await prefetch(tools,...ask(agent,'分析 /dashboard 页面'))
+  assert.deepEqual(seen,['src/pages/dashboard.tsx'])
+ }finally{rmSync(project,{recursive:true,force:true})}
+})
+test('多语言追问、换任务和回到上一任务识别',async t=>{
+  const {step,tool,stats}=fixture(t)
+  await step(1,'修复首页')
+  await tool('edit',{file_path:'a.js'})
+  let turn=2
+  for(const text of ['继续','continúa','progreso','résumé','Fortschritt','まとめ','진행']){
+    await step(1,text,turn++)
+    assert.equal((await stats()).task.turn,1,text)
+  }
+  await step(1,'nueva tarea',30)
+  assert.equal((await stats()).task.turn,30)
+  await step(1,'vuelve a la tarea anterior',31)
+  assert.equal((await stats()).task.turn,1)
+})
+
+test('多语言验收审计识别测试、覆盖率和语义验收',()=>{
+  const cases=[
+    ['Corrige src/a.js y src/b.js. Ejecuta las pruebas y mide la cobertura','La interfaz debe verse correcta'],
+    ['Corrige src/a.js et src/b.js. Exécute les tests et mesure la couverture','L’expérience utilisateur doit être correcte'],
+    ['Repariere src/a.js und src/b.js. Tests ausführen und Abdeckung messen','Die Oberfläche muss korrekt aussehen'],
+    ['src/a.js と src/b.js を修正し、テストを実行してカバレッジを測る','画面の使いやすさを確認する'],
+    ['src/a.js 와 src/b.js 수정하고 테스트 실행 및 커버리지 측정','화면 사용성을 확인한다']
+  ]
+  for(const [goal,acceptance] of cases){
+    const missing=auditPlan(goal,[{title:'修复 a',acceptance:'功能正确',files:['src/a.js']}])
+    const codes=new Set(missing.map(x=>x.code))
+    assert.ok(codes.has('missing-file'),goal)
+    assert.ok(codes.has('missing-verification'),goal)
+    assert.ok(codes.has('missing-coverage'),goal)
+    const semantic=auditPlan(goal,[{title:'修复并验证',acceptance,dependsOn:[],files:['src/a.js','src/b.js'],test:true,command:'npm test',coverageRequired:true,minimumCoverage:80,autoAccept:true}])
+    assert.ok(semantic.some(x=>x.code==='unsafe-auto-accept'),goal)
+  }
+})
+
+test('多语言修改、测试识别与只读限制',()=>{
+  for(const text of [
+    'Corrige el error y ejecuta las pruebas',
+    'Corrige le bug et exécute les tests',
+    'Behebe den Fehler und führe Tests aus',
+    '修正してテストを実行して',
+    '수정하고 테스트 실행해'
+  ]){
+    const turn=startTurn(text,{key:'k',edits:0},1)
+    assert.equal(turn.check,true,text)
+    assert.equal(turn.skip,false,text)
+  }
+  for(const text of [
+    'No modifiques el archivo, solo lee',
+    'Ne modifie pas le fichier',
+    'Nicht ändern, nur lesen',
+    '変更しないで',
+    '수정하지 마'
+  ]){
+    const turn=startTurn(text,{key:'k',edits:0},1)
+    assert.equal(turn.skip,true,text)
+    assert.equal(turn.check,false,text)
+  }
+})
+
+test('多语言依赖预测与否定限制',()=>{
+  const learn=()=>{const a={};for(const p of ['a.js','b.js','a.js','b.js'])observe(a,p,'');return a}
+  for(const text of ['analiza las dependencias','analyse les dépendances','Abhängigkeiten anzeigen','分析依赖','依存関係を分析して','의존성 분석']){
+    assert.deepEqual(predict(learn(),['a.js'],text),['b.js'],text)
+  }
+  for(const text of ['analiza las dependencias sin dependencias','analyse les dépendances sans dépendances','Abhängigkeiten anzeigen ohne Abhängigkeiten','анализируй зависимости без зависимостей','依存関係を分析して 依存なし','의존성 분석 의존성 없이']){
+    assert.deepEqual(predict(learn(),['a.js'],text),[],text)
+  }
+})
+
+test('多语言文件请求列表连词与碎片化任务清单',async t=>{
+  for(const text of ['lee a.js y b.js','lis a.js et b.js','Lese a.js und b.js','leia a.js e b.js','прочитай a.js и b.js','読んで a.js と b.js','읽어줘 a.js 과 b.js']){
+    assert.deepEqual(requestedFiles(text),['a.js','b.js'],text)
+  }
+  const {step,tool,stats}=fixture(t)
+  await step(1,'Corrige a.js y ejecuta las pruebas, luego informe el resultado')
+  await tool('edit',{file_path:'a.js'})
+  const items=(await stats()).checklist
+  assert.ok(items.some(item=>item.test),JSON.stringify(items))
+  assert.ok(items.some(item=>item.files.includes('a.js')),JSON.stringify(items))
+})
+
+test('结构化测试报告优先于文本启发式并保持未知输出保守',()=>{
+ const check=(text,value={exitCode:0})=>verification({name:'bash',arguments:{command:'npm test'}},{content:[{type:'text',text}],value})
+ assert.equal(check('✔ handles 1 failed request\nℹ tests 1\nℹ pass 1\nℹ fail 0'),'passed')
+ assert.equal(check('all good\ncustom runner output'),'unknown')
+ const xmlOk='<?xml version="1.0"?><testsuites><testsuite name="x" tests="3" failures="0" errors="0" skipped="0"><testcase name="a"/></testsuite></testsuites>'
+ const xmlFail='<testsuite tests="3" failures="1" errors="0" skipped="0"><testcase name="a"><failure/></testcase></testsuite>'
+ assert.equal(check(xmlOk),'passed');assert.equal(check(xmlFail),'failed')
+ assert.equal(check('{"numTotalTests":2,"numPassedTests":2,"numFailedTests":0,"success":true}'),'passed')
+ assert.equal(check('{"numTotalTests":2,"numPassedTests":1,"numFailedTests":1,"success":false}'),'failed')
+ assert.equal(check('{"stats":{"tests":4,"passes":4,"failures":0,"pending":0}}'),'passed')
+ assert.equal(check('TAP version 13\n1..2\nok 1 - a\nok 2 - b'),'passed')
+ assert.equal(check('TAP version 13\n1..2\nok 1 - a\nnot ok 2 - b'),'failed')
+ const goOk='{"Action":"pass","Package":"p","Test":"TestA"}\n{"Action":"pass","Package":"p","Test":"TestB"}'
+ const goFail='{"Action":"pass","Package":"p","Test":"TestA"}\n{"Action":"fail","Package":"p","Test":"TestB"}'
+ assert.equal(check(goOk),'passed');assert.equal(check(goFail),'failed')
+})
+
+test('计划测试报告文件可提供结构化判定',async t=>{
+ const {agent,j,step,tool,stats,h}=fixture(t),text='修复 parser.js 并运行测试'
+ await step(1,text)
+ await h.flow_progress({action:'plan',items:[{
+  title:'验证 parser.js',acceptance:'parser.js 测试通过',files:['parser.js'],test:true,command:'node --test parser.test.js',testReport:'reports/junit.xml'
+ }]},{agent})
+ const turn=startTurn(text,j.binding(agent),1);await tool('edit',{file_path:'parser.js'})
+ const calls=[]
+ const tools={async execute({calls:[c]}){const args=JSON.parse(c.arguments);calls.push(c.name)
+  if(c.name==='read')return {results:[{callId:c.id,result:{content:[{type:'text',text:'<path>reports/junit.xml</path>\n<type>file</type>\n<content>\n1: <testsuite tests="2" failures="0" errors="0" skipped="0">\n2: <testcase name="a"/>\n3: <testcase name="b"/>\n4: </testsuite>\n(End of file - total 4 lines)\n</content>'}]}}]}
+  return {results:[{callId:c.id,result:{value:{exitCode:0},content:[{type:'text',text:'custom runner summary'}]}}]}
+ }}
+ await review(tools,j,{agent,turn:1},turn)
+ assert.deepEqual(calls,[process.platform==='win32'?'pwsh':'bash','read'])
+ const state=(await stats()).task
+ assert.equal(state.check,'passed')
+ assert.ok(state.evidence.some(item=>item.file==='parser.js'))
+})
+
+test('计划审计提取多需求片段并提示拆分或遗漏',()=>{
+ const missing=auditPlan('实现解析器并接入应用',[{title:'实现解析器',acceptance:'解析器正确处理输入',files:['src/parser.js']}])
+ assert.ok(missing.some(item=>item.code==='missing-requirement'&&/接入应用/.test(item.clause)))
+ assert.ok(missing.some(item=>item.code==='plan-too-coarse'))
+ const revised=auditPlan('实现解析器并接入应用',[
+  {title:'实现解析器',acceptance:'解析器正确处理输入',files:['src/parser.js']},
+  {title:'接入应用',acceptance:'应用调用解析器显示结果',dependsOn:[1],files:['src/app.js']}
+ ])
+ assert.deepEqual(revised,[])
+})
+
+test('覆盖率解析拒绝缺少表头表格和异常比例',()=>{
+ assert.deepEqual(parseCoverage('src/a.js | 80 | 50 | 100 | 90 |',['src/a.js']),[])
+ assert.deepEqual(parseCoverage('File | % Stmts | % Branch | % Funcs | % Lines |\n--- | --- | --- | --- | --- |\nsrc/a.js | 80 | 50 | 100 | 101 |',['src/a.js']),[])
+ assert.deepEqual(parseCoverage('TN:\nSF:src/a.js\nLF:10\nLH:11\nend_of_record',['src/a.js']),[])
+ assert.deepEqual(parseCoverage('<coverage><packages><package><classes><class filename="src/a.js" line-rate="1.5"/></classes></package></packages></coverage>',['src/a.js']),[])
+ assert.deepEqual(parseCoverage('File | % Stmts | % Branch | % Funcs | % Lines |\n--- | --- | --- | --- | --- |\nsrc/a.js | 80 | 50 | 100 | 90 |',['src/a.js']),[{file:'src/a.js',linePercent:90,branchPercent:50,functionPercent:100,format:'istanbul-text'}])
+})
+
+test('计划拒绝无测试关联或越界的测试报告路径',async t=>{
+ const {agent,h,step}=fixture(t);await step(1,'实现工作流')
+ await assert.rejects(h.flow_progress({action:'plan',items:[{title:'只做实现',acceptance:'完成',testReport:'reports/junit.xml'}]},{agent}))
+ await assert.rejects(h.flow_progress({action:'plan',items:[{title:'测试',acceptance:'通过',test:true,testReport:'../junit.xml'}]},{agent}))
+})
+
+test('运行时直接发布 tools/stream，不再依赖宿主补丁桥',()=>{
+ const old=globalThis[HOST_STREAM_BRIDGE_KEY]
+ delete globalThis[HOST_STREAM_BRIDGE_KEY]
+ try{
+  assert.equal(hostStreamingAvailable(),true)
+  const events=[]
+  const agent={dispatch:{emit:(name,payload)=>events.push({name,payload})}}
+  assert.equal(publishHostStreamItem(agent,'call-1',{index:1,total:2,remaining:1,item:{path:'a.js'}}),true)
+  assert.equal(events.length,1)
+  assert.equal(events[0].name,'tools/stream')
+  assert.equal(events[0].payload.tool,'flow_read')
+  assert.equal(events[0].payload.callId,'call-1')
+  assert.equal(events[0].payload.index,1)
+  assert.equal(events[0].payload.remaining,1)
+ }finally{
+  if(old===undefined)delete globalThis[HOST_STREAM_BRIDGE_KEY]
+  else globalThis[HOST_STREAM_BRIDGE_KEY]=old
+ }
+})
+
+test('模型并发限制通过 llm/stream 运行时生效并遵守上限与排队',async()=>{
+ const old=process.env.DSH_FLOW_MAX_MODEL_CONCURRENCY
+ process.env.DSH_FLOW_MAX_MODEL_CONCURRENCY='2'
+ resetHostRuntimeForTests()
+ const listeners={}
+ const ctx={on:(name,fn)=>{listeners[name]=fn;return()=>{delete listeners[name]}}}
+ const dispose=registerLiveModelLimit(ctx)
+ try{
+  assert.equal(typeof listeners['llm/stream'],'function')
+  let active=0,max=0
+  const gates=[]
+  const next=()=>{
+   return (async function*(){
+    active++;max=Math.max(max,active)
+    let resolveGate
+    const gate=new Promise(resolve=>{resolveGate=resolve;gates.push(resolve)})
+    try{
+     yield {id:'chunk'}
+     await gate
+    }finally{active--}
+   })()
+  }
+  const s1=listeners['llm/stream']({},next)
+  const s2=listeners['llm/stream']({},next)
+  const s3=listeners['llm/stream']({},next)
+  const first=await s1.next()
+  assert.equal(first.value.id,'chunk')
+  const second=await s2.next()
+  assert.equal(second.value.id,'chunk')
+  const thirdPending=s3.next()
+  assert.deepEqual(modelConcurrencyStats(),{limit:2,active:2,queued:1})
+  assert.equal(max,2)
+  gates.shift()()
+  await s1.next()
+  const third=await thirdPending
+  assert.equal(third.value.id,'chunk')
+  assert.equal(max,2)
+  assert.deepEqual(modelConcurrencyStats(),{limit:2,active:2,queued:0})
+  gates.shift()()
+  await s2.next()
+  const s3Pending=s3.next()
+  await new Promise(resolve=>setTimeout(resolve,0))
+  gates.shift()()
+  await s3Pending
+  await s1.return();await s2.return();await s3.return()
+  assert.equal(modelConcurrencyStats().active,0)
+ }finally{
+  dispose()
+  resetHostRuntimeForTests()
+  if(old===undefined)delete process.env.DSH_FLOW_MAX_MODEL_CONCURRENCY
+  else process.env.DSH_FLOW_MAX_MODEL_CONCURRENCY=old
+ }
+})
+
+test('运行时在下一步自动预取 flow_read 续读并避免重复',async()=>{
+ resetHostRuntimeForTests()
+ const continuationResult=cursor=>JSON.stringify({status:'ready',results:[{path:'b.js',content:'export const b=1'}],remaining:cursor==='c1'?1:0,continuation:cursor==='c1'?{tool:'flow_read_next',arguments:{cursor:'c2'},remaining:1}:undefined})
+ const events=[
+  {type:'turn/start',data:{turn:1}},
+  {type:'step/start',data:{turn:1,step:1}},
+  {type:'tool/result',data:{message:{role:'tool',source:{kind:'tool',callId:'x'},content:[{type:'text',text:JSON.stringify({status:'ready',results:[{path:'a.js'}],remaining:2,continuation:{tool:'flow_read_next',arguments:{cursor:'c1'},remaining:2}})}]}}},
+  {type:'step/end',data:{turn:1,step:1}},
+ ]
+ const agent={session:{snapshotEvents:()=>events}}
+ const calls=[]
+ const tools={execute:async input=>{
+  calls.push(input)
+  const id=input.calls[0].id
+  return {results:[{callId:id,result:{isError:false,content:[{type:'text',text:continuationResult('c1')}]}}]}
+ }}
+ const decision={kind:'enter',messages:[]}
+ const contexts=await runtimeContinuationContexts(tools,agent,decision,undefined)
+ assert.equal(calls.length,1)
+ assert.equal(calls[0].calls[0].name,'flow_read_next')
+ assert.deepEqual(JSON.parse(calls[0].calls[0].arguments),{cursor:'c1'})
+ assert.equal(contexts.length,1)
+ assert.equal(contexts[0].role,'user')
+ assert.equal(contexts[0].source.kind,'dsh-flow-continuation')
+ assert.equal(contexts[0].source.summary,'prefetched continuation (remaining 1)')
+ assert.match(contexts[0].content[0].text,/b\.js/)
+ // Same agent/cursor is not fetched twice, and an already injected legacy context suppresses the live one.
+ assert.deepEqual(await runtimeContinuationContexts(tools,agent,decision,undefined),[])
+ assert.deepEqual(await runtimeContinuationContexts(tools,agent,{kind:'enter',messages:[{source:{kind:'dsh-flow-continuation'}}]},undefined),[])
+})
+
+test('默认渐进读取无需宿主补丁即可单次流式收齐并直接发布 tools/stream',async()=>{
+ const old=globalThis[HOST_STREAM_BRIDGE_KEY];delete globalThis[HOST_STREAM_BRIDGE_KEY]
+ try{
+  const registered={},events=[]
+  const agent={dispatch:{emit:(name,payload)=>events.push({name,payload})}}
+  const tools={register:tool=>{registered[tool.name]=tool},async execute({calls:[call]}){const path=JSON.parse(call.arguments).file_path;return {results:[{callId:call.id,result:{content:[{type:'text',text:`${path}\nline\n(End of file - total 2 lines)`}]}}]}}}
+  registerWorkflow({tools})
+  const result=JSON.parse(await registered.flow_read.execute({paths:['a.js','b.js'],progressive:true},{agent,callId:'call-stream'}))
+  assert.equal(result.streamed,true)
+  assert.equal(result.status,'done')
+  assert.equal(result.remaining,0)
+  assert.equal(result.results.length,2)
+  assert.equal(events.length,2)
+  assert.equal(events[0].name,'tools/stream')
+  assert.equal(events[0].payload.tool,'flow_read')
+  assert.equal(events[0].payload.callId,'call-stream')
+  assert.equal(events[0].payload.type,'item')
+ }finally{
+  if(old===undefined)delete globalThis[HOST_STREAM_BRIDGE_KEY];else globalThis[HOST_STREAM_BRIDGE_KEY]=old
+ }
+})
+
+test('停用插件时显式释放模型与工具并发、路由及后续步骤回调',async()=>{
+ const oldLimit=process.env.DSH_FLOW_MAX_MODEL_CONCURRENCY
+ process.env.DSH_FLOW_MAX_MODEL_CONCURRENCY='2'
+ resetHostRuntimeForTests()
+ const listeners={},disposers=[]
+ const ctx={
+  tools:{register(){}},
+  systemPrompt:{section(){},context(){}},
+  on(name,fn){listeners[name]=fn;const off=()=>{if(listeners[name]===fn)delete listeners[name]};disposers.push(off);return off},
+  effect(fn){const dispose=fn();disposers.push(dispose);return dispose},
+ }
+ try{
+  apply(ctx)
+  const preStep=listeners['agent/pre-step']
+  assert.equal(typeof preStep,'function')
+  // Simulate Cordis fiber disposal in reverse effect order.
+  const disposeAll=()=>{for(const dispose of disposers.splice(0).reverse())dispose?.()}
+  disposeAll()
+  for(const name of ['llm/stream','tools/execute','tools/pre-execute','tools/post-execute','agent/pre-step','agent/turn-stopping']){
+   assert.equal(listeners[name],undefined,name)
+  }
+  // A handler already captured before unload must not inject tracking after dispose.
+  const event={agent:{session:{header:{id:'s1',cwd:'C:/tmp'},snapshotEvents:()=>[]}},step:1,turn:1,messages:[]}
+  const decision={kind:'enter',messages:[]}
+  assert.equal(await preStep(event,async()=>decision),decision)
+ }finally{
+  resetHostRuntimeForTests()
+  if(oldLimit===undefined)delete process.env.DSH_FLOW_MAX_MODEL_CONCURRENCY
+  else process.env.DSH_FLOW_MAX_MODEL_CONCURRENCY=oldLimit
+ }
+})
+
+test('停用插件立即恢复解释器追踪环境变量并释放未完成的 shell 追踪',async()=>{
+ const keys=['NODE_OPTIONS','DSH_FLOW_TRACE_BASE','DSH_FLOW_TRACE_ROOT','PYTHONPATH','RUBYLIB','RUBYOPT','PHP_INI_SCAN_DIR']
+ const saved=Object.fromEntries(keys.map(key=>[key,process.env[key]]))
+ const oldLimit=process.env.DSH_FLOW_MAX_MODEL_CONCURRENCY
+ process.env.DSH_FLOW_MAX_MODEL_CONCURRENCY='2'
+ resetHostRuntimeForTests()
+ const dir=mkdtempSync(join(tmpdir(),'dsh-flow-dispose-'))
+ const hooks={}
+ const ctx={tools:{register(){}},systemPrompt:{section(){},context(){}},on(name,fn){hooks[name]=fn}}
+ const journal={dir,binding(){return null},context(){return ''}}
+ const stop=install(ctx,journal)
+ try{
+  const exec={name:'pwsh',callId:'trace-1',agent:{session:{header:{cwd:dir}}}}
+  await hooks['tools/pre-execute'](exec,async()=>({kind:'allow'}))
+  assert.match(process.env.NODE_OPTIONS??'',/runtime-trace-hook\.mjs/)
+  assert.equal(process.env.DSH_FLOW_TRACE_ROOT,dir)
+  stop()
+  for(const key of keys) assert.equal(process.env[key],saved[key],key)
+ }finally{
+  stop()
+  resetHostRuntimeForTests()
+  if(oldLimit===undefined)delete process.env.DSH_FLOW_MAX_MODEL_CONCURRENCY
+  else process.env.DSH_FLOW_MAX_MODEL_CONCURRENCY=oldLimit
+  rmSync(dir,{recursive:true,force:true})
+ }
+})
+
+test('停用模型并发限制会放行排队请求且不遗留监听',async()=>{
+ const old=process.env.DSH_FLOW_MAX_MODEL_CONCURRENCY
+ process.env.DSH_FLOW_MAX_MODEL_CONCURRENCY='1'
+ resetHostRuntimeForTests()
+ let listenerCount=0
+ const ctx={on(name,fn){listenerCount++; return ()=>{listenerCount--;if(listenerCount<0)listenerCount=0}}}
+ const dispose=registerLiveModelLimit(ctx)
+ try{
+  const releaseFirst=await acquireModelSlot()
+  const pending=acquireModelSlot()
+  assert.deepEqual(modelConcurrencyStats(),{limit:1,active:1,queued:1})
+  dispose()
+  const releaseSecond=await Promise.race([pending,new Promise((_,reject)=>setTimeout(()=>reject(new Error('dispose left model request queued')),150))])
+  assert.equal(listenerCount,0)
+  assert.deepEqual(modelConcurrencyStats(),{limit:1,active:0,queued:0})
+  releaseFirst()
+  releaseSecond()
+ }finally{
+  dispose()
+  resetHostRuntimeForTests()
+  if(old===undefined)delete process.env.DSH_FLOW_MAX_MODEL_CONCURRENCY
+  else process.env.DSH_FLOW_MAX_MODEL_CONCURRENCY=old
+ }
+})
+
+test('停用工具并发限制会放行排队调用且保留清理后的状态',async()=>{
+ const previous=configureHostConcurrency(1)
+ let listener
+ const dispose=registerHostConcurrency({on(name,fn){listener=fn;return()=>{if(listener===fn)listener=undefined}}})
+ let releaseFirst
+ try{
+  const first=listener({name:'read',callId:'a'},async()=>{
+   await new Promise(resolve=>{releaseFirst=resolve})
+   return 'first'
+  })
+  const second=listener({name:'read',callId:'b'},async()=>'second')
+  await new Promise(resolve=>setTimeout(resolve,0))
+  assert.equal(typeof releaseFirst,'function')
+  dispose()
+  const result=await Promise.race([second,new Promise((_,reject)=>setTimeout(()=>reject(new Error('dispose left tool call queued')),150))])
+  assert.equal(result,'second')
+  assert.equal(listener,undefined)
+  assert.equal(hostConcurrencyLimit(),1)
+  releaseFirst()
+  assert.equal(await first,'first')
+ }finally{
+  dispose()
+  configureHostConcurrency(previous)
+ }
+})
 

@@ -1,13 +1,23 @@
-name: Upload release tarball
+name: Publish release tarball
 on:
-  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
 permissions:
   contents: write
 jobs:
-  upload:
+  publish:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - run: gh release upload v3.3.7 releases/dsh-flow-3.3.7.tgz --clobber
+      - name: Create release and upload archive
+        shell: bash
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          test -f "releases/dsh-flow-${version}.tgz"
+          gh release create "$GITHUB_REF_NAME" \
+            "releases/dsh-flow-${version}.tgz" \
+            --title "dsh-flow ${version}" \
+            --generate-notes
         env:
           GH_TOKEN: ${{ github.token }}
