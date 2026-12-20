@@ -29,19 +29,19 @@ const output = {
 const skipReading = skipReadingIntent
 
 const recent = new WeakMap()
-export function resetReads(agent) {
+export function resetReads(agent,dir) {
   invalidate(agent,true)
   recent.delete(agent)
   resetBatchCapacity(agent)
-  resetReadCursors(agent)
+  resetReadCursors(agent,dir)
 }
 // Task switches and focus changes only abort active cursors and adaptive
 // hints; literal anchors remain valid while the conversation keeps old output.
-export function resetFocusState(agent) {
+export function resetFocusState(agent,dir) {
   invalidate(agent,true,{keepAnchors:true})
   recent.delete(agent)
   resetBatchCapacity(agent)
-  resetReadCursors(agent)
+  resetReadCursors(agent,dir)
 }
 
 
@@ -432,12 +432,48 @@ export function registerWorkflow(ctx,journal) {
     const report=JSON.parse(raw)
     if(options.offset!==undefined)return raw
     const seen=new Map(report.results.filter(row=>row.ok).map(row=>[pathKey(row.path),row.path]))
-    let front=report.results.filter(row=>row.ok&&!row.redacted&&typeof row.text==='string')
+    const anchorText=(path,step)=>{
+      const anchor=memory(exec.agent)?.anchors?.get(pathKey(path))
+      if(!anchor||typeof anchor.text!=='string')return
+      if(step!==undefined&&anchor.step!==step)return
+      return anchor.text
+    }
+    const resolveText=(row,seenPaths=new Set())=>{
+      if(!row?.ok||row.redacted)return
+      if(typeof row.text==='string')return row.text
+      if(row.reuse)return anchorText(row.reuse,row.step)
+      if(row.base&&Array.isArray(row.parts)){
+        const base=anchorText(row.base,row.step)
+        if(typeof base!=='string')return
+        const lines=base.split('\n'),out=[]
+        for(const part of row.parts){
+          if(typeof part==='string'){out.push(part);continue}
+          const range=part?.lines
+          if(!Array.isArray(range)||range.length!==2)return
+          const [start,end]=range
+          if(!Number.isInteger(start)||!Number.isInteger(end)||start<1||end<start||end>lines.length)return
+          out.push(...lines.slice(start-1,end))
+        }
+        return out.join('\n')
+      }
+      if(row.sameTextAs){
+        const key=pathKey(row.path)
+        if(seenPaths.has(key)||seenPaths.size>8)return
+        seenPaths.add(key)
+        const target=report.results.find(item=>item?.ok&&!item.redacted&&item.path&&pathKey(item.path)===pathKey(row.sameTextAs))
+        if(target&&target!==row)return resolveText(target,seenPaths)
+        return anchorText(row.sameTextAs)
+      }
+    }
+    const rowText=row=>{try{return resolveText(row)}catch{return}}
+    let front=report.results.filter(row=>row.ok&&!row.redacted&&typeof rowText(row)==='string')
     let lookups=0
     for(let depth=1;depth<=maxDependencyDepth&&front.length&&seen.size<maxDependencyFiles;depth++){
       const next=[]
       for(const row of front){
-        for(const candidate of scanDependencies(row.path,row.text)){
+        const text=rowText(row)
+        if(typeof text!=='string')continue
+        for(const candidate of scanDependencies(row.path,text)){
           if(seen.size>=maxDependencyFiles||seen.has(pathKey(candidate))||sensitive.test(candidate))continue
           if(!filePattern.test(candidate)&&++lookups>3)continue
           const resolved=await resolveImport(ctx.tools,exec,candidate,[])
@@ -460,7 +496,7 @@ export function registerWorkflow(ctx,journal) {
         for(const key of ['elapsedMs','retries','charsRemoved','tokensRemoved','merged'])report[key]=(report[key]||0)+(extra[key]||0)
         if(extra.tokenMeasurement==='host-token-meter')report.tokenMeasurement='host-token-meter'
       }
-      front=discovered.filter(row=>row.ok&&!row.redacted&&typeof row.text==='string')
+      front=discovered.filter(row=>row.ok&&!row.redacted&&typeof rowText(row)==='string')
     }
     return JSON.stringify(report)
   }
@@ -524,7 +560,7 @@ export function registerWorkflow(ctx,journal) {
       if(args.action==='plan')return journal.plan(exec.agent,args.items)
       if (args.action==='clear' && journal) {
         await journal.clear(exec.agent,args.scope)
-        resetReads(exec.agent)
+        resetReads(exec.agent,journal?.dir)
         return args.scope==='workspace'?'当前工作区的任务进度和备注已清除。':
           args.scope==='task'?'当前任务的进度和备注已清除。':'当前会话进度已清除，工作区共享任务仍保留。'
       }

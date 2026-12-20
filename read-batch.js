@@ -229,7 +229,7 @@ export async function batch(tools, options, exec, budget=textBudget(exec.agent))
   const prepared=offset!==undefined?results:compact(results)
   allocate(prepared,budget,focus)
   for(const row of prepared){
-    if(!row.ok||!row.clipped||typeof row.text!=='string')continue
+    if(!row.ok||!row.clipped||typeof row.text!=='string'||row.partialLine)continue
     const last=lastDisplayedLine(row.text)
     const next=row.resumeLine??(last===undefined?undefined:last+1)
     if(next!==undefined){
@@ -244,7 +244,7 @@ export async function batch(tools, options, exec, budget=textBudget(exec.agent))
     if(!row.ok || !row.text || row.redacted || !exec.agent || state.epoch!==epoch)return row
     if(!exec.matchOnly&&filePattern.test(row.path)&&!isBlockedPath(row.path)&&observe(exec.agent,row.path,row.text,!auto))predictionRereads++
     if(offset!==undefined||exec.deferEncoding)return row
-    if(row.clipped && (row.omittedPrefix||row.resumeLine||!/^1: /u.test(row.text)))return row
+    if(row.clipped && (row.omittedPrefix||row.resumeLine||row.partialLine||!/^1: /u.test(row.text)))return row
     const delta=encode(exec.agent,row.path,row.text,{local,partial:row.clipped,force:!auto && options.limit!==undefined})
     if(!delta || JSON.stringify(delta).length>=row.text.length)return row
     return {path:row.path,ok:true,clipped:row.clipped,nextLine:row.nextLine,...delta}

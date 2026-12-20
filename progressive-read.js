@@ -1,10 +1,13 @@
 import { createHash, randomUUID } from 'node:crypto'
+import { readdirSync, readFileSync, rmSync } from 'node:fs'
 import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
-import { canonical, memory, pathKey } from './engine.js'
+import { canonical, encode, memory, pathKey } from './engine.js'
 import { batch, completeRead, textBudget } from './read-batch.js'
 
 const cursorBuckets=new WeakMap()
+const cursorDirs=new WeakMap()
+const cursorGenerations=new WeakMap()
 let cursorSequence=0
 const MAX_PROGRESSIVE_WORKERS=8
 const fullFile=/\(End of file - total \d+ lines\)\s*$/
@@ -12,10 +15,58 @@ function contentHash(row){
   if(!row?.ok||row.clipped||row.redacted||typeof row.text!=='string'||!fullFile.test(row.text))return
   return createHash('sha256').update(row.text).digest('hex')
 }
-export function resetReadCursors(agent) {
+function cursorFile(dir,id){return join(dir,'cursors',createHash('sha256').update(id).digest('hex')+'.json')}
+function removeCursorFile(dir,id){
+  if(!dir||!id)return
+  try{rmSync(cursorFile(dir,id),{force:true})}catch{}
+}
+function removeSessionCursors(dir,sessionId){
+  if(!dir||typeof sessionId!=='string'||!sessionId)return
+  const folder=join(dir,'cursors')
+  try{
+    for(const name of readdirSync(folder)){
+      if(!name.endsWith('.json'))continue
+      const file=join(folder,name)
+      try{
+        const saved=JSON.parse(readFileSync(file,'utf8'))
+        if(saved?.sessionId===sessionId)rmSync(file,{force:true})
+      }catch{}
+    }
+  }catch{}
+}
+function encodeDelivered(agent,row,force=false){
+  if(!agent||!row?.ok||row.clipped||row.redacted||typeof row.text!=='string'||!fullFile.test(row.text))return row
+  const delta=encode(agent,row.path,row.text,{force})
+  if(!delta)return row
+  const encoded={path:row.path,ok:true,clipped:false,...(row.nextLine!==undefined?{nextLine:row.nextLine}:{}),...delta}
+  return JSON.stringify(encoded).length<JSON.stringify(row).length?encoded:row
+}
+function prepareDelivered(agent,row,anchors,options){
+  if(options?.offset!==undefined)return row
+  const hash=contentHash(row)
+  if(!hash)return row
+  const first=anchors.get(hash)
+  if(first){
+    const ref={path:row.path,ok:true,sameTextAs:first}
+    return JSON.stringify(ref).length<JSON.stringify(row).length?ref:row
+  }
+  const encoded=encodeDelivered(agent,row,options?.limit!==undefined)
+  if(encoded!==row){
+    if(encoded.reuse)anchors.set(hash,encoded.reuse)
+    return encoded
+  }
+  anchors.set(hash,row.path)
+  return row
+}
+export function resetReadCursors(agent,dir) {
+  cursorGenerations.set(agent,(cursorGenerations.get(agent)??0)+1)
   const bucket=cursorBuckets.get(agent)
-  if(bucket)for(const cursor of bucket.values())abortCursor(cursor,'cleared')
+  if(bucket)for(const cursor of bucket.values()){
+    abortCursor(cursor,'cleared')
+    removeCursorFile(cursor.dir??dir,cursor.id)
+  }
   cursorBuckets.delete(agent)
+  removeSessionCursors(dir??cursorDirs.get(agent),agent?.session?.header?.id)
 }
 function abortCursor(cursor,reason) {
   if(cursor.closed)return
@@ -27,24 +78,33 @@ function bucketFor(agent) {
   let bucket=cursorBuckets.get(agent)
   if(!bucket){bucket=new Map();cursorBuckets.set(agent,bucket)}
   const cutoff=Date.now()-10*60*1000
-  for(const cursor of bucket.values())if(cursor.createdAt<cutoff)abortCursor(cursor,'expired')
+  for(const [id,cursor] of bucket)if(cursor.createdAt<cutoff){
+    abortCursor(cursor,'expired')
+    removeCursorFile(cursor.dir,cursor.id)
+    bucket.delete(id)
+  }
   while(bucket.size>=16){
     const oldest=bucket.values().next().value
     abortCursor(oldest,'capacity')
+    removeCursorFile(oldest.dir,oldest.id)
     bucket.delete(oldest.id)
   }
   return bucket
 }
-async function cursorPath(dir,id){return join(dir,'cursors',createHash('sha256').update(id).digest('hex')+'.json')}
 async function saveCursor(cursor,dir){
   if(!dir||cursor.closed)return
+  cursor.dir??=dir
+  cursorDirs.set(cursor.agent,dir)
   try{
     await mkdir(join(dir,'cursors'),{recursive:true})
-    const temp=`${await cursorPath(dir,cursor.id)}.${randomUUID()}`
+    if(cursor.closed)return
+    const target=cursorFile(dir,cursor.id),temp=`${target}.${randomUUID()}`
     await writeFile(temp,JSON.stringify({id:cursor.id,sessionId:cursor.sessionId,createdAt:cursor.createdAt,
       paths:cursor.paths,delivered:[...cursor.deliveredPaths],dedup:[...cursor.dedupAnchors],
       args:cursor.args,bindingKey:cursor.bindingKey,total:cursor.total}))
-    await rename(temp,await cursorPath(dir,cursor.id))
+    if(cursor.closed){await rm(temp,{force:true}).catch(()=>{});return}
+    await rename(temp,target)
+    if(cursor.closed)removeCursorFile(dir,cursor.id)
   }catch{}
 }
 function launchCursorTasks(tools,cursor,paths,journal,binding){
@@ -79,15 +139,7 @@ async function nextCursorResult(cursor,signal,wait=true) {
     return remaining>0?{remaining,continuation:{tool:'flow_read_next',arguments:{cursor:cursor.id},remaining,expiresAt:cursor.createdAt+10*60*1000}}:{remaining:0}
   }
   if(cursor.ready.length){
-    let row=cursor.ready.shift()
-    const hash=contentHash(row)
-    if(hash){
-      const first=cursor.dedupAnchors.get(hash)
-      if(first){
-        const ref={path:row.path,ok:true,sameTextAs:first}
-        if(JSON.stringify(ref).length<JSON.stringify(row).length)row=ref
-      }else cursor.dedupAnchors.set(hash,row.path)
-    }
+    const row=prepareDelivered(cursor.agent,cursor.ready.shift(),cursor.dedupAnchors,cursor.args)
     cursor.delivered++
     cursor.deliveredPaths?.add(row.path)
     return {cursor:cursor.id,status:'ready',results:[row],completed:cursor.completed,...progress(),
@@ -133,7 +185,7 @@ export async function startProgressive(tools,args,exec,journal,binding) {
   const bucket=bucketFor(agent),id=`flow-${++cursorSequence}-${randomUUID().slice(0,8)}`
   const cursor={id,agent,sessionId:agent.session?.header?.id,epoch:memory(agent).epoch,bindingKey:binding?.key,total:files.length,completed:0,delivered:0,pending:files.length,
     paths:files,deliveredPaths:new Set(),dedupAnchors:new Map(),args:{limit:args.limit,offset:args.offset,focus:args.focus},perFile:Math.min(5000,Math.max(600,Math.floor(textBudget(agent)/files.length))),
-    ready:[],waiters:[],createdAt:Date.now(),started:performance.now(),elapsedMs:0,closed:'',controller:new AbortController()}
+    dir:journal?.dir,ready:[],waiters:[],createdAt:Date.now(),started:performance.now(),elapsedMs:0,closed:'',controller:new AbortController()}
   bucket.set(id,cursor)
   launchCursorTasks(tools,cursor,files,journal,binding)
   const cancel=()=>abortCursor(cursor,'cancelled')
@@ -148,17 +200,20 @@ export async function startProgressive(tools,args,exec,journal,binding) {
 }
 export async function nextProgressive(agent,cursorId,exec={}) {
   const bucket=cursorBuckets.get(agent)??bucketFor(agent)
+  const generation=cursorGenerations.get(agent)??0
   let cursor=bucket.get(cursorId)
   if(!cursor&&exec.dir){
     try{
-      const file=await cursorPath(exec.dir,cursorId),saved=JSON.parse(await readFile(file,'utf8'))
-      if(saved.id===cursorId&&saved.sessionId===agent?.session?.header?.id&&Date.now()-saved.createdAt<10*60*1000){
+      const file=cursorFile(exec.dir,cursorId),saved=JSON.parse(await readFile(file,'utf8'))
+      if((cursorGenerations.get(agent)??0)!==generation)throw Error('读取游标不存在、已过期或已完成。')
+      if(typeof saved.sessionId==='string'&&saved.sessionId&&saved.id===cursorId&&saved.sessionId===agent?.session?.header?.id&&Date.now()-saved.createdAt<10*60*1000){
         const delivered=new Set(saved.delivered??[]),missing=saved.paths.filter(path=>!delivered.has(path))
         if(missing.length&&exec.tools){
+          cursorDirs.set(agent,exec.dir)
           cursor={id:cursorId,agent,sessionId:saved.sessionId,epoch:memory(agent).epoch,bindingKey:saved.bindingKey,total:saved.paths.length,
             completed:delivered.size,delivered:delivered.size,pending:missing.length,paths:saved.paths,deliveredPaths:delivered,
             dedupAnchors:new Map((saved.dedup??[]).filter(entry=>Array.isArray(entry)&&entry.length===2&&typeof entry[0]==='string'&&typeof entry[1]==='string'&&delivered.has(entry[1]))),
-            args:saved.args,perFile:Math.min(5000,Math.max(600,Math.floor(textBudget(agent)/Math.max(1,missing.length)))),ready:[],waiters:[],
+            args:saved.args,perFile:Math.min(5000,Math.max(600,Math.floor(textBudget(agent)/Math.max(1,missing.length)))),dir:exec.dir,ready:[],waiters:[],
             createdAt:saved.createdAt,started:performance.now(),elapsedMs:0,closed:'',controller:new AbortController()}
           bucket.set(cursorId,cursor)
           launchCursorTasks(exec.tools,cursor,missing,exec.journal,exec.binding)
@@ -171,8 +226,9 @@ export async function nextProgressive(agent,cursorId,exec={}) {
   if(exec.signal?.aborted)abortCursor(cursor,'cancelled')
   if(exec.cancel===true)abortCursor(cursor,'cancelled')
   const result=await nextCursorResult(cursor,exec.signal,true)
-  if(cursor.closed||result.status==='done'){bucket.delete(cursor.id);if(exec.dir)await rm(await cursorPath(exec.dir,cursorId),{force:true}).catch(()=>{})}
-  else await saveCursor(cursor,exec.dir)
+  const dir=exec.dir??cursor.dir??cursorDirs.get(agent)
+  if(cursor.closed||result.status==='done'){bucket.delete(cursor.id);removeCursorFile(dir,cursorId)}
+  else await saveCursor(cursor,dir)
   return JSON.stringify(result)
 }
 export async function* streamRead(tools,args,exec,journal,binding) {
@@ -191,7 +247,7 @@ export async function* streamRead(tools,args,exec,journal,binding) {
   const signal=controller.signal
   const epoch=memory(agent).epoch
   const perFile=Math.min(5000,Math.max(600,Math.floor(textBudget(agent)/files.length)))
-  const ready=[],waiters=[]
+  const ready=[],waiters=[],dedupAnchors=new Map()
   let pending=files.length,completed=0,exhausted=false
   const wake=()=>{for(const resolve of waiters.splice(0))resolve()}
   const enqueue=row=>{ready.push(row);completed++;wake()}
@@ -228,7 +284,7 @@ export async function* streamRead(tools,args,exec,journal,binding) {
     while(delivered<files.length){
       if(signal.aborted)throw signal.reason instanceof Error?signal.reason:Object.assign(new Error('Aborted'),{name:'AbortError'})
       if(ready.length){
-        const result=ready.shift();delivered++
+        const result=prepareDelivered(agent,ready.shift(),dedupAnchors,args);delivered++
         yield {type:'item',result,total:files.length,completed,remaining:files.length-delivered}
         continue
       }

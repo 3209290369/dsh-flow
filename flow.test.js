@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { tracker, auditPlan } from './tracker.js'
 import { mkdtempSync, rmSync, writeFileSync, readFileSync, readdirSync, utimesSync, statSync, mkdirSync, existsSync } from 'node:fs'
 import { apply, install } from './index.js'
-import { batch, progress, compact, prefetch, requestedFiles, completeRead, registerWorkflow, resetReadCursors, flowReadStream } from './workflow.js'
+import { batch, progress, compact, prefetch, requestedFiles, completeRead, registerWorkflow, resetReadCursors, flowReadStream, streamRead, startProgressive, nextProgressive } from './workflow.js'
 import { mkdtemp, rmdir } from 'node:fs/promises'
 import { tmpdir, homedir } from 'node:os'
 import { join, delimiter, dirname } from 'node:path'
@@ -299,7 +299,7 @@ test('模型收到的两个工具都声明对象参数及必填字段', () => {
   }
 })
 
-test('安装辅助脚本使用显式指定的 DSH profile 并复制 3.4.3 文档与评估器',async()=>{
+test('安装辅助脚本使用显式指定的 DSH profile 并复制 3.4.4 文档与评估器',async()=>{
   const profile=mkdtempSync(join(tmpdir(),'flow-profile-'))
   try{
     mkdirSync(join(profile,'vendor','dsh-flow','host-patch'),{recursive:true})
@@ -313,8 +313,9 @@ test('安装辅助脚本使用显式指定的 DSH profile 并复制 3.4.3 文档
     assert.ok(config.dsh.profile.bundles.includes('dsh-flow'))
     assert.equal(config.dependencies['dsh-flow'],'file:./vendor/dsh-flow')
     assert.ok(readFileSync(join(profile,'vendor','dsh-flow','engine.js'),'utf8').includes('export function canonical'))
+    assert.ok(readFileSync(join(profile,'vendor','dsh-flow','verification-3.4.4.md'),'utf8').length>0)
     assert.ok(readFileSync(join(profile,'vendor','dsh-flow','verification-3.4.3.md'),'utf8').length>0)
-    assert.equal(JSON.parse(readFileSync(join(profile,'vendor','dsh-flow','package.json'),'utf8')).version,'3.4.3')
+    assert.equal(JSON.parse(readFileSync(join(profile,'vendor','dsh-flow','package.json'),'utf8')).version,'3.4.4')
     assert.ok(readFileSync(join(profile,'vendor','dsh-flow','plan-eval.mjs'),'utf8').includes('evaluatePlanCases'))
     assert.equal(existsSync(join(profile,'vendor','dsh-flow','runtime-trace','python','__pycache__')),false)
     assert.equal(existsSync(join(profile,'vendor','dsh-flow','host-patch')),false)
@@ -892,6 +893,32 @@ test('flow_read 直接读取 Ruby 和 PHP 主文件时自动返回本地静态�
   assert.deepEqual(report.results.map(row=>row.path),[main,child],main)
   assert.equal(report.results[1].ok,true,main)
  }
+})
+test('flow_read 命中正文复用引用时仍按当前路径展开依赖',async()=>{
+ const registered={},seen=[],agent={}
+ const lines=["require_relative 'ruby_item'",...Array.from({length:10},(_,i)=>`# padding ${i} ${'x'.repeat(30)}`)]
+ const mainText=`${lines.map((line,i)=>`${i+1}: ${line}`).join('\n')}\n(End of file - total ${lines.length} lines)`
+ const tools={
+  register(tool){registered[tool.name]=tool},
+  async execute({calls}){
+   return {results:await Promise.all(calls.map(async call=>{
+    const path=JSON.parse(call.arguments).file_path
+    seen.push(path)
+    const content=path==='ruby_reuse.rb'?mainText:`1: // dependency fixture\n(End of file - total 1 lines)`
+    return {callId:call.id,result:{content:[{type:'text',text:`<path>${path}</path>\n<type>file</type>\n<content>\n${content}\n</content>`}]}}
+   }))}
+  }
+ }
+ registerWorkflow({tools})
+ const first=JSON.parse(await registered.flow_read.execute({paths:['ruby_reuse.rb']},{agent}))
+ assert.equal(first.results[0].ok,true)
+ assert.ok(seen.includes('ruby_item.rb'))
+ begin(agent,1,true)
+ seen.length=0
+ const second=JSON.parse(await registered.flow_read.execute({paths:['ruby_reuse.rb']},{agent}))
+ assert.equal(second.results[0].reuse,'ruby_reuse.rb')
+ assert.deepEqual(seen,['ruby_reuse.rb','ruby_item.rb'])
+ assert.ok(second.results.some(row=>row.path==='ruby_item.rb'&&row.ok))
 })
 test('追问保留文件、待验证状态和当前任务，压缩后摘要同步更新',async t=>{
   const {agent,h,step,tool,stats}=fixture(t)
@@ -2988,5 +3015,109 @@ test('停用工具并发限制会放行排队调用且保留清理后的状态',
   dispose()
   configureHostConcurrency(previous)
  }
+})
+
+test('预算裁剪首行超过配额时保留完整首行并返回下一行号',async()=>{
+ const line=`1: ${'x'.repeat(1000)}`
+ const text=`${line}\n2: second line\n3: third line\n(End of file - total 3 lines)`
+ const report=JSON.parse(await batch(mockRead(()=>text),{paths:['min.js']},{agent:{}},200))
+ const row=report.results[0]
+ assert.equal(row.clipped,true)
+ assert.equal(row.text,line)
+ assert.equal(row.resumeLine,2)
+ assert.equal(row.nextLine,2)
+})
+
+test('预算裁剪首行超长时保持配额且不伪造下一行号',async()=>{
+ const line=`1: ${'x'.repeat(6000)}`
+ const text=`${line}\n2: tail\n(End of file - total 2 lines)`
+ const report=JSON.parse(await batch(mockRead(()=>text),{paths:['huge.min.js']},{agent:{}},200))
+ const row=report.results[0]
+ assert.equal(row.clipped,true)
+ assert.equal(row.partialLine,true)
+ assert.equal(row.text.length,200)
+ assert.equal(row.nextLine,undefined)
+ assert.equal(row.resumeLine,undefined)
+})
+
+test('流式渐进读取折叠完整同文并在交付后建立可复用基准',async()=>{
+ const body=Array.from({length:30},(_,i)=>`${i+1}: ${'same content '.repeat(4)}`).join('\n')+'\n(End of file - total 30 lines)'
+ const tools=mockRead(()=>body)
+ const agent={}
+ const first=[]
+ for await(const event of streamRead(tools,{paths:['a.js','b.js']},{agent}))if(event.type==='item')first.push(event.result)
+ assert.equal(first[0].path,'a.js')
+ assert.equal(first[0].text,body)
+ assert.equal(first[1].path,'b.js')
+ assert.equal(first[1].sameTextAs,'a.js')
+ assert.equal(first[1].text,undefined)
+ assert.ok(memory(agent).anchors.has('a.js'))
+ begin(agent,1,true)
+ const later=[]
+ for await(const event of streamRead(tools,{paths:['c.js']},{agent}))if(event.type==='item')later.push(event.result)
+ assert.equal(later[0].path,'c.js')
+ assert.equal(later[0].reuse,'a.js')
+ assert.equal(later[0].text,undefined)
+})
+
+test('流式渐进显式 offset 始终返回正文，显式 limit 只去重不做增量复用',async()=>{
+ const body=Array.from({length:30},(_,i)=>`${i+1}: ${'same content '.repeat(4)}`).join('\n')+'\n(End of file - total 30 lines)'
+ const tools=mockRead(()=>body)
+ const offsetAgent={session:{header:{id:'stream-offset-session'}}}
+ const offsetResults=[]
+ for await(const event of streamRead(tools,{paths:['a.js','b.js'],offset:1},{agent:offsetAgent}))if(event.type==='item')offsetResults.push(event.result)
+ assert.equal(offsetResults[0].text,body)
+ assert.equal(offsetResults[1].text,body)
+ assert.equal(offsetResults[1].sameTextAs,undefined)
+
+ const limitAgent={session:{header:{id:'stream-limit-session'}}}
+ begin(limitAgent,1,true)
+ encode(limitAgent,'base.js',body)
+ begin(limitAgent,2,true)
+ const limitResults=[]
+ for await(const event of streamRead(tools,{paths:['copy.js'],limit:200},{agent:limitAgent}))if(event.type==='item')limitResults.push(event.result)
+ assert.equal(limitResults[0].text,body)
+ assert.equal(limitResults[0].reuse,undefined)
+})
+
+test('渐进读取仅在交付时建立基准，并在交付后复用已有完整正文',async t=>{
+ const dir=mkdtempSync(join(tmpdir(),'flow-progressive-anchor-'));t.after(()=>rmSync(dir,{recursive:true,force:true}))
+ const body=Array.from({length:30},(_,i)=>`${i+1}: ${'same content '.repeat(4)}`).join('\n')+'\n(End of file - total 30 lines)'
+ const slowTools={async execute({calls:[call]}){await new Promise(r=>setTimeout(r,80));return {results:[{callId:call.id,result:{content:[{type:'text',text:body}]}}]}}}
+ const abortedAgent={session:{header:{id:'progressive-abort-session'}}}
+ const controller=new AbortController()
+ const pending=startProgressive(slowTools,{paths:['aborted.js']},{agent:abortedAgent,signal:controller.signal},{dir})
+ setTimeout(()=>controller.abort(),5)
+ const cancelled=JSON.parse(await pending)
+ assert.equal(cancelled.status,'cancelled')
+ await new Promise(r=>setTimeout(r,120))
+ assert.equal(memory(abortedAgent).anchors.has('aborted.js'),false)
+
+ const tools=mockRead(()=>body)
+ const freshAgent={}
+ const delivered=JSON.parse(await startProgressive(tools,{paths:['fresh.js']},{agent:freshAgent}))
+ assert.equal(delivered.results[0].text,body)
+ assert.ok(memory(freshAgent).anchors.has('fresh.js'))
+
+ const reusedAgent={}
+ begin(reusedAgent,1,true)
+ encode(reusedAgent,'base.js',body)
+ begin(reusedAgent,2,true)
+ const reused=JSON.parse(await startProgressive(tools,{paths:['copy.js']},{agent:reusedAgent}))
+ assert.equal(reused.results[0].reuse,'base.js')
+ assert.equal(reused.results[0].text,undefined)
+})
+
+test('resetReadCursors 删除磁盘检查点后旧游标不能复活',async t=>{
+ const dir=mkdtempSync(join(tmpdir(),'flow-cursor-reset-'));t.after(()=>rmSync(dir,{recursive:true,force:true}))
+ const tools={async execute({calls:[call]}){const path=JSON.parse(call.arguments).file_path;if(path==='slow.js')await new Promise(r=>setTimeout(r,60));return {results:[{callId:call.id,result:{content:[{type:'text',text:`${path}\n(End of file - total 1 lines)`}]}}]}}}
+ const agent={session:{header:{id:'cursor-reset-session'}}}
+ const first=JSON.parse(await startProgressive(tools,{paths:['fast.js','slow.js']},{agent},{dir}))
+ assert.equal(first.results[0].path,'fast.js')
+ assert.equal(readdirSync(join(dir,'cursors')).length,1)
+ resetReadCursors(agent,dir)
+ assert.equal(readdirSync(join(dir,'cursors')).length,0)
+ await new Promise(r=>setTimeout(r,80))
+ await assert.rejects(()=>nextProgressive(agent,first.cursor,{dir,tools}),/读取游标不存在/)
 })
 

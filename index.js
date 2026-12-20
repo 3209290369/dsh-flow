@@ -71,12 +71,12 @@ export function install(ctx,journal) {
     begin(event.agent,event.step,event.messages?.some(m=>m.source?.kind==='user'))
     const hasUser=decision.messages?.some?.(m=>m.role==='user'&&m.source?.kind==='user')
     if(hasUser&&userTurns.get(event.agent)!==event.turn){
-      resetReadCursors(event.agent)
+      resetReadCursors(event.agent,journal?.dir)
       userTurns.set(event.agent,event.turn)
     }
     let enriched=decision
-    try { enriched=await journal.step(event,decision,()=>resetFocusState(event.agent)) ?? decision }
-    catch { resetFocusState(event.agent); return decision }
+    try { enriched=await journal.step(event,decision,()=>resetFocusState(event.agent,journal?.dir)) ?? decision }
+    catch { resetFocusState(event.agent,journal?.dir); return decision }
     if(disposed)return decision
     const userMessage=[...(event.messages??[])].reverse().find(m=>m?.role==='user'&&m?.source?.kind==='user'&&Array.isArray(m.content)&&m.content.some(x=>x?.type==='text'))
     if(userMessage?.source?.kind==='user' && event.agent){
@@ -150,9 +150,9 @@ export function install(ctx,journal) {
       const shellLog=['pwsh','bash'].includes(exec.name)&&!result.isError&&result.value?.exitCode===0&&/^(?:Get-Content|cat|tail|head)\s+[\w./-]+\.log$/i.test(exec.arguments?.command??'')
       if (!late && agent && !shellLog && !['read','glob','grep','ls','search','flow_read','flow_read_next','flow_progress'].includes(exec.name)) {
         if(['edit','write','apply_patch'].includes(exec.name)) {
-          const state=memory(agent);state.epoch++;state.controller?.abort();state.suggestions.clear();state.symbols?.clear();resetReadCursors(agent)
+          const state=memory(agent);state.epoch++;state.controller?.abort();state.suggestions.clear();state.symbols?.clear();resetReadCursors(agent,journal?.dir)
         } else interrupt(agent)
-        if (exec.name==='compress') resetReads(agent)
+        if (exec.name==='compress') resetReads(agent,journal?.dir)
       }
       if (exec.name==='flow_progress') return decision
       const started=starts.get(exec)
