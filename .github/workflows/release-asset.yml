@@ -15,8 +15,10 @@ jobs:
         run: |
           version="${GITHUB_REF_NAME#v}"
           test -f "releases/dsh-flow-${version}.tgz"
+          cp "releases/dsh-flow-${version}.tgz" "dsh-flow.tgz"
           gh release create "$GITHUB_REF_NAME" \
             "releases/dsh-flow-${version}.tgz" \
+            "dsh-flow.tgz" \
             --title "dsh-flow ${version}" \
             --generate-notes
         env:
