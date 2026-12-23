@@ -2,7 +2,9 @@ export const filePattern = /^(?:[\p{L}\p{N}_-]+\/)*[\p{L}\p{N}_-][\p{L}\p{N}_.-]
 export const sourceExtensionPattern='(?:[cm]?[jt]sx?|vue|svelte|astro|mdx|py|pyi|go|rs|rb|php|java|kt|kts|scala|cs|swift|dart|c|h|cc|cpp|cxx|hpp|hh|lua|ex|exs|erl|hs|clj|sh|bash|sql|proto|graphql|gql)'
 
 export const envLimit=(name,fallback,min,max)=>{
-  const value=Number(process.env[name])
+  const raw=process.env[name]
+  if(typeof raw!=='string'||!raw.trim())return fallback
+  const value=Number(raw)
   return Number.isFinite(value)?Math.max(min,Math.min(max,Math.floor(value))):fallback
 }
 

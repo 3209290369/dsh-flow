@@ -5,6 +5,8 @@ import {validTestCommand} from './commands.js'
 import {detectProjectRunners} from './runners.js'
 import {withRuntimeTraceEnvironment} from './runtime-trace.js'
 import {testIntent, codeChangeIntent, restrictedIntent} from './multilingual.js'
+import {autoAcceptanceProblem} from './plan-audit.js'
+import {asArray} from './guards.js'
 
 const requestsTest=testIntent
 const changesCode=codeChangeIntent
@@ -40,7 +42,7 @@ async function call(tools,agent,signal,name,args){
   const run=()=>tools.execute({agent,signal,calls:[{name,id,arguments:JSON.stringify(args)}]})
   const response=(name==='bash'||name==='pwsh')?await withRuntimeTraceEnvironment(run,agent?.session?.header?.cwd):await run()
   signal?.throwIfAborted()
-  const row=response.results[0]
+  const row=response?.results?.[0]
   if(row?.callId===id)return row.result
 }
 async function readCoverageReport(tools,agent,signal,path){
@@ -49,12 +51,14 @@ async function readCoverageReport(tools,agent,signal,path){
   for(let page=0;page<128;page++){
     const result=await call(tools,agent,signal,'read',{file_path:path,offset,limit:200})
     if(!result||result.isError)return
-    const raw=(result.content??[]).filter(x=>x.type==='text').map(x=>x.text).join('\n')
+    const raw=asArray(result.content).filter(x=>x.type==='text').map(x=>x.text).join('\n')
     if(!raw)return
-    const body=/<content>\r?\n([\s\S]*)\r?\n<\/content>/.exec(raw)?.[1]??raw
     const next=/Use offset=(\d+) to continue/i.exec(raw)?.[1]
     const eof=/\(End of file - total \d+ lines\)/i.test(raw)
-    parts.push(body.replace(/\n?\((?:Showing lines \d+-\d+ of \d+\. Use offset=\d+ to continue\.|End of file - total \d+ lines)\)\s*$/i,''))
+    const body=(/<content>\r?\n([\s\S]*)\r?\n<\/content>/.exec(raw)?.[1]??raw)
+      .replace(/^\d+:\s?/gm,'')
+      .replace(/\n?\((?:Showing lines \d+-\d+ of \d+\. Use offset=\d+ to continue\.|End of file - total \d+ lines)\)\s*$/i,'')
+    parts.push(body)
     if(eof||!next||Number(next)<=offset)break
     offset=Number(next)
   }
@@ -64,7 +68,7 @@ async function withTestReport(tools,agent,signal,result,path){
   if(!path)return result
   const report=await readCoverageReport(tools,agent,signal,path)
   if(!report)return result
-  return {...result,content:[...(result.content??[]),{type:'text',text:`[flow-test-report]\n${report}`}]}
+  return {...result,content:[...asArray(result.content),{type:'text',text:`[flow-test-report]\n${report}`}]}
 }
 async function discoverCoverageReports(tools,agent,signal){
   const result=await call(tools,agent,signal,'glob',{pattern:'{coverage/lcov.info,coverage/lcov-report/lcov.info,coverage/coverage-final.info,coverage/coverage-final.json,coverage/cobertura-coverage.xml,coverage.xml,cobertura.xml}'})
@@ -116,7 +120,8 @@ export async function review(tools,journal,event,turn){
         }
       }
       let accepted=false
-      if(!result.isError&&stats.task.check==='passed'&&item.autoAccept&&valid()){
+      if(!result.isError&&stats.task.check==='passed'&&item.autoAccept&&
+         !autoAcceptanceProblem({...item,minimumCoverage:item.coverage?.minimum})&&valid()){
         try{
           await journal.item(agent,item.id,'accepted',item.files)
           stats=await journal.stats(agent)

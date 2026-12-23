@@ -88,6 +88,11 @@ export const testIntent = zhEnEsFrDePtRuJaKo(
   'テスト|試験|検証|確認|カバレッジ|実行',
   '테스트|검증|확인|커버리지|실행')
 
+// Names for test runs, narrower than request verbs such as "verify".
+export const testRunIntent = zhEnEsFrDePtRuJaKo(
+  '测试|用例', 'tests?|pytest|specs?', 'pruebas?', 'tests?', 'tests?|testen',
+  'testes?', 'тест[а-яё]*', 'テスト|試験', '테스트')
+
 export const coverageIntent = zhEnEsFrDePtRuJaKo(
   '覆盖率',
   'coverage',

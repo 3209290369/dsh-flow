@@ -11,39 +11,70 @@ const count = value => {
 }
 
 const verdict = ({tests, passed, failed, skipped, errors = 0}) => {
-  const total = count(tests) ?? ((count(passed) ?? 0) + (count(failed) ?? 0) + (count(skipped) ?? 0))
-  const fail = (count(failed) ?? 0) + (count(errors) ?? 0)
-  const pass = count(passed) ?? Math.max(0, total - fail - (count(skipped) ?? 0))
-  const skip = count(skipped) ?? 0
-  if (fail > 0) return {status: 'failed', totals: {tests: total, passed: pass, failed: fail, skipped: skip}}
-  if (total > 0 && pass > 0) return {status: skip >= total ? 'incomplete' : 'passed', totals: {tests: total, passed: pass, failed: 0, skipped: skip}}
-  return {status: 'incomplete', totals: {tests: total, passed: pass, failed: 0, skipped: skip}}
+  const explicitTotal = count(tests)
+  const explicitPassed = count(passed)
+  const explicitFailed = count(failed)
+  const explicitSkipped = count(skipped)
+  const explicitErrors = count(errors) ?? 0
+  const fail = (explicitFailed ?? 0) + explicitErrors
+  const skip = explicitSkipped ?? 0
+  const total = explicitTotal ?? ((explicitPassed ?? 0) + fail + skip)
+  const pass = explicitPassed ?? Math.max(0, total - fail - skip)
+  const totals = {tests: total, passed: pass, failed: fail, skipped: skip}
+  if (explicitFailed !== null && fail > 0) return {status: 'failed', totals}
+  if (explicitTotal === null || explicitPassed === null || explicitFailed === null ||
+      explicitSkipped === null || explicitPassed + explicitFailed + explicitErrors + explicitSkipped !== explicitTotal) {
+    return {status: 'incomplete', totals}
+  }
+  if (explicitTotal > 0 && explicitPassed > 0 && explicitSkipped < explicitTotal) return {status: 'passed', totals}
+  return {status: 'incomplete', totals}
 }
 
 function jsonObjects(text) {
-  const found = []
-  let index = 0
-  while (found.length < 8 && index < text.length && index < 2_000_000) {
-    const start = text.indexOf('{', index)
-    if (start < 0) break
-    let depth = 0, inString = false, escape = false, end = -1
-    const limit = Math.min(text.length, start + 2_000_000)
-    for (let i = start; i < limit; i++) {
-      const ch = text[i]
-      if (inString) {
-        if (escape) escape = false
-        else if (ch === '\\') escape = true
-        else if (ch === '"') inString = false
-        continue
-      }
-      if (ch === '"') inString = true
-      else if (ch === '{') depth++
-      else if (ch === '}' && --depth === 0) { end = i; break }
+  const limit = Math.min(text.length, 2_000_000)
+  const starts = []
+  const ring = new Array(1024)
+  let closed = 0, inString = false, escape = false
+  for (let i = 0; i < limit; i++) {
+    const ch = text[i]
+    if (inString) {
+      if (escape) escape = false
+      else if (ch === '\\') escape = true
+      else if (ch === '"') inString = false
+      continue
     }
-    if (end < 0) { index = start + 1; continue }
-    const slice = text.slice(start, end + 1)
-    try { found.push(JSON.parse(slice)) } catch {}
-    index = end + 1
+    if (ch === '"') inString = true
+    else if (ch === '{') starts.push(i)
+    else if (ch === '}' && starts.length) {
+      const start = starts.pop()
+      if (i - start + 1 <= 2_000_000) ring[closed++ % ring.length] = { start, end: i + 1 }
+    }
+  }
+  const candidates = []
+  for (let k = Math.max(0, closed - ring.length); k < closed; k++) {
+    const item = ring[k % ring.length]
+    if (item) candidates.push(item)
+  }
+  candidates.sort((a, b) => a.start - b.start)
+  const found = []
+  let coveredUntil = -1, attempts = 0, attemptBytes = 0
+  for (const { start, end } of candidates) {
+    if (found.length >= 8 || attempts >= 256) break
+    if (start < coveredUntil) continue
+    let next = start + 1
+    while (next < end && /\s/.test(text[next])) next++
+    if (text[next] !== '"' && text[next] !== '}') continue
+    const length = end - start
+    if (length > 2_000_000 || attemptBytes + length > 8_000_000) continue
+    attempts++
+    attemptBytes += length
+    try {
+      const value = JSON.parse(text.slice(start, end))
+      if (value && typeof value === 'object') {
+        found.push(value)
+        coveredUntil = end
+      }
+    } catch {}
   }
   return found
 }
@@ -62,18 +93,22 @@ function fromJson(text) {
     // Mocha JSON reporter.
     const stats = data.stats && typeof data.stats === 'object' ? data.stats : null
     if (stats && (count(stats.tests) !== null || count(stats.passes) !== null) && (count(stats.failures) !== null || count(stats.passes) !== null)) {
-      return {framework: 'mocha-json', ...verdict({tests: stats.tests, passed: stats.passes, failed: stats.failures, skipped: stats.pending ?? stats.tests - (count(stats.passes) ?? 0) - (count(stats.failures) ?? 0)})}
+      return {framework: 'mocha-json', ...verdict({tests: stats.tests, passed: stats.passes, failed: stats.failures, skipped: stats.pending ?? 0})}
     }
     // Playwright JSON reporter.
     if (stats && (count(stats.expected) !== null || count(stats.unexpected) !== null) && count(stats.unexpected) !== null) {
-      return {framework: 'playwright-json', ...verdict({tests: count(stats.expected) + count(stats.unexpected) + (count(stats.skipped) ?? 0) + (count(stats.flaky) ?? 0), passed: stats.expected, failed: stats.unexpected, skipped: stats.skipped})}
+      return {framework: 'playwright-json', ...verdict({tests: count(stats.expected) + count(stats.unexpected) + (count(stats.skipped) ?? 0) + (count(stats.flaky) ?? 0), passed: count(stats.expected) + (count(stats.flaky) ?? 0), failed: stats.unexpected, skipped: stats.skipped ?? 0})}
     }
     // Simple structured summary emitted by a custom reporter.
     if (count(data.tests ?? data.total) !== null && count(data.passed) !== null && count(data.failed) !== null) {
-      return {framework: 'structured-json', ...verdict({tests: data.tests ?? data.total, passed: data.passed, failed: data.failed, skipped: data.skipped ?? data.pending})}
+      return {framework: 'structured-json', ...verdict({tests: data.tests ?? data.total, passed: data.passed, failed: data.failed, skipped: data.skipped ?? data.pending ?? 0})}
     }
   }
   return null
+}
+
+function junitCases(text) {
+  return [...text.matchAll(/<testcase\b[^>]*\/>|<testcase\b[^>]*>[\s\S]*?<\/testcase\s*>/gi)].map(match => match[0])
 }
 
 function fromJunit(text) {
@@ -85,51 +120,60 @@ function fromJunit(text) {
     return match ? match[1] : null
   }
   let tests = 0, failed = 0, skipped = 0, errors = 0
-  let hadAttrs = false
   for (const tag of suiteTags) {
     const t = count(attr(tag, 'tests'))
     const f = count(attr(tag, 'failures'))
     const e = count(attr(tag, 'errors'))
     const s = count(attr(tag, 'skipped'))
-    if (t !== null || f !== null || e !== null || s !== null) hadAttrs = true
     tests += t ?? 0
     failed += f ?? 0
     errors += e ?? 0
     skipped += s ?? 0
   }
-  if (!hadAttrs) {
-    const cases = [...text.matchAll(/<testcase\b[^>]*>[\s\S]*?<\/testcase\s*>|<testcase\b[^>]*\/>/gi)]
-    tests = cases.length
-    for (const item of cases) {
-      if (/<(?:failure|error)\b/i.test(item[0])) failed++
-      else if (/<skipped\b/i.test(item[0])) skipped++
-    }
-  } else {
-    const caseCount = [...text.matchAll(/<testcase\b/gi)].length
-    if (tests === 0 && caseCount > 0) tests = caseCount
+  // Suite attributes may be partial. Reconcile each count independently.
+  const cases = junitCases(text)
+  let caseFailures = 0, caseSkipped = 0
+  for (const item of cases) {
+    if (/<(?:failure|error)\b/i.test(item)) caseFailures++
+    else if (/<skipped\b/i.test(item)) caseSkipped++
   }
-  if (tests === 0) return {framework: 'junit-xml', status: 'incomplete', totals: {tests: 0, passed: 0, failed, skipped}}
-  return {framework: 'junit-xml', ...verdict({tests, passed: Math.max(0, tests - failed - errors - skipped), failed, errors, skipped})}
+  tests = Math.max(tests, cases.length)
+  failed = Math.max(failed + errors, caseFailures)
+  skipped = Math.max(skipped, caseSkipped)
+  if (tests === 0) {
+    if (failed > 0) return {framework: 'junit-xml', status: 'failed', totals: {tests: failed + skipped, passed: 0, failed, skipped}}
+    return {framework: 'junit-xml', status: 'incomplete', totals: {tests: 0, passed: 0, failed, skipped}}
+  }
+  return {framework: 'junit-xml', ...verdict({tests, passed: Math.max(0, tests - failed - skipped), failed, skipped})}
 }
 
 function fromTap(text) {
   const lines = text.split(/\r?\n/)
-  if (!lines.some(line => /^(?:ok|not ok)\b/.test(line.trim()))) return null
+  // An indented subtest has its own plan; its parent's result counts once.
+  let indent = Infinity
+  for (const line of lines) {
+    if (/^\s*Bail out!/i.test(line)) return {framework: 'tap', status: 'failed', totals: {tests: 0, passed: 0, failed: 1, skipped: 0}}
+    if (/^\s*(?:(?:ok|not ok)\b|1\.\.\d+(?:\s*#.*)?\s*$)/.test(line)) indent = Math.min(indent, line.search(/\S/))
+  }
+  if (indent === Infinity) return null
   let tests = 0, failed = 0, skipped = 0, plan = null
   for (const line of lines) {
+    if (line.search(/\S/) !== indent) continue
     const raw = line.trim()
-    const p = /^1\.\.(\d+)$/.exec(raw)
+    const p = /^1\.\.(\d+)(?:\s*#.*)?$/.exec(raw)
     if (p) { plan = Number(p[1]); continue }
     const m = /^(ok|not ok)\b\s*(\d+)?(.*)$/i.exec(raw)
     if (!m) continue
     tests++
     const rest = m[3] ?? ''
-    if (/^#\s*(?:SKIP|TODO)\b/i.test(rest.trim()) || /\b#\s*(?:SKIP|TODO)\b/i.test(rest)) skipped++
+    if (/(?:^|\s)#\s*(?:SKIP|TODO)\b/i.test(rest)) skipped++
     else if (m[1].toLowerCase() === 'not ok') failed++
   }
   if (tests === 0 && plan === null) return null
   const total = plan !== null ? Math.max(plan, tests) : tests
-  return {framework: 'tap', ...verdict({tests: total, passed: total - failed - skipped, failed, skipped})}
+  const result = verdict({tests: total, passed: tests - failed - skipped, failed, skipped})
+  if (plan !== null && tests !== plan && !failed) result.status = 'incomplete'
+  return {framework: 'tap', ...result}
 }
 
 function fromGoJson(text) {
@@ -148,9 +192,10 @@ function fromGoJson(text) {
     }
     const key = `${event.Package ?? ''}\u0000${event.Test}`
     if (ids.has(key) && !['pass', 'fail', 'skip'].includes(event.Action)) continue
+    if (ids.has(key)) continue
     if (event.Action === 'pass') { ids.add(key); tests++; passed++ }
-    else if (event.Action === 'fail') { if (!ids.has(key)) tests++; ids.add(key); failed++ }
-    else if (event.Action === 'skip') { if (!ids.has(key)) tests++; ids.add(key); skipped++ }
+    else if (event.Action === 'fail') { ids.add(key); tests++; failed++ }
+    else if (event.Action === 'skip') { ids.add(key); tests++; skipped++ }
   }
   if (!seen) return null
   if (tests === 0) {

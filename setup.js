@@ -37,20 +37,24 @@ if (process.argv[2] === 'disable') {
   for (const file of ['client.js', 'host-patch-control.js']) {
     fs.rmSync(join(vendor, file), { force: true })
   }
-  for (const file of ['adaptive.js','analyzers.js','runners.js','coverage.js','evidence.js','commands.js','dependencies.js','build-manifests.js','review.js','engine.js','token-meter.js','host-limiter.js','host-stream.js','host-runtime.js','tracker.js','context-message.js','checkpoint-store.js','progress-store.js','task-brief.js','plan-audit.js','test-verification.js','workflow.js','workflow-config.js','read-request.js','read-batch.js','progressive-read.js','import-resolver.js','multilingual.js','sensitive.js','stream-adapter.js','runtime-trace.js','runtime-trace-hook.mjs','runtime-trace-core.mjs','index.js','runtime.js','cordis.patch.yml','package.json','README.md','plan-eval.mjs','verification-3.4.3.md','verification-3.4.2.md','verification-3.4.1.md','verification-3.4.0.md']) {
-    fs.copyFileSync(new URL(file, import.meta.url), join(vendor, file))
-  }
-  for (const file of ['eval/plan-cases.json','eval/dsh-log-to-case.mjs','eval/recorded-deepseek-v4.1-flash.jsonl']) {
+  const pkg = JSON.parse(fs.readFileSync(new URL('package.json', import.meta.url), 'utf8'))
+  if (!Array.isArray(pkg.files) || !pkg.files.length) throw Error('package.json 缺少 files 清单')
+  const separatelyHandled = /^(?:setup\.js|bench\.[^/]+|verification-.*\.md|flow(?:\.test|-test-helpers|-[a-z0-9-]+\.tests)\.js)$/
+  const runtimeFiles = [...new Set([...pkg.files.map(String), 'package.json'])]
+  for (const file of runtimeFiles.filter(file => !separatelyHandled.test(file))) {
     const target = join(vendor, file)
     fs.mkdirSync(dirname(target), { recursive: true })
     fs.copyFileSync(new URL(file, import.meta.url), target)
   }
-  for (const file of ['runtime-trace/php/runtime-trace-php.php','runtime-trace/python/sitecustomize.py','runtime-trace/ruby/dsh_flow_runtime_trace.rb']) {
-    const target = join(vendor, file)
-    fs.mkdirSync(dirname(target), { recursive: true })
-    fs.copyFileSync(new URL(file, import.meta.url), target)
+  const verificationDocs = fs.readdirSync(new URL('.', import.meta.url)).filter(file => /^verification-.*\.md$/.test(file)).sort()
+  for (const file of verificationDocs) fs.copyFileSync(new URL(file, import.meta.url), join(vendor, file))
+  const existing = (() => { try { return fs.lstatSync(link) } catch { return null } })()
+  let linkTarget = null
+  if (existing?.isSymbolicLink()) {
+    try { linkTarget = fs.realpathSync(link) } catch { /* dangling link */ }
   }
-  if (!fs.existsSync(link)) {
+  if (!existing || (existing.isSymbolicLink() && linkTarget !== fs.realpathSync(vendor))) {
+    if (existing?.isSymbolicLink()) fs.unlinkSync(link)
     fs.mkdirSync(dirname(link), { recursive: true })
     fs.symlinkSync(vendor, link, 'junction')
   }
@@ -63,9 +67,14 @@ if (process.argv[2] === 'disable') {
 const after = JSON.stringify(config, null, 2) + '\n'
 if (after !== before) {
   const temp = `${manifest}.${name}-${Date.now()}`
-  fs.writeFileSync(temp + '.bak', before, { flag: 'wx' })
-  fs.writeFileSync(temp, after, { flag: 'wx' })
-  if (fs.readFileSync(manifest, 'utf8') !== before) throw Error('配置正在变更，请重试')
-  fs.renameSync(temp, manifest)
+  try {
+    fs.writeFileSync(temp + '.bak', before, { flag: 'wx' })
+    fs.writeFileSync(temp, after, { flag: 'wx' })
+    if (fs.readFileSync(manifest, 'utf8') !== before) throw Error('配置正在变更，请重试')
+    fs.renameSync(temp, manifest)
+  } finally {
+    try { fs.rmSync(temp, { force: true }) } catch {}
+    try { fs.rmSync(temp + '.bak', { force: true }) } catch {}
+  }
 }
 console.log(name, config.dsh.profile.bundles.includes(name) ? 'enabled' : 'disabled')

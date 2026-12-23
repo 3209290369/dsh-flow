@@ -47,20 +47,23 @@ export function requestedFiles(input) {
     return paths.length <= maxPrefetchFiles && paths.every(p=>filePattern.test(p) && !isBlockedPath(p)) ? uniquePaths(paths) : []
   }
   if(/^速读(?:\s|$)/u.test(text))return []
-  if (text.length > maxPromptChars || /怎么读取|```|:\/\/|\.\.[/\\]|\bexample\b/iu.test(text)) return []
+  // Strip URL literals before parsing so a link cannot turn its path suffix
+  // into a local file request, while an accompanying local path still works.
+  const local=text.replace(/\b[a-z][a-z0-9+.-]*:\/\/[^\s"'`<>，。；、）)\]]+/giu,' ')
+  if (text.length > maxPromptChars || /怎么读取|```|\.\.[/\\]|(?<![./\w-])example(?![./\w-])/iu.test(local)) return []
   // Parse a list directly following the action, plus explicit paths elsewhere after the action verb.
   // This keeps explicit requests working when the user wraps them in prose.
-  const action = startAction.exec(text)
+  const action = startAction.exec(local)
   let actionEnd=-1
   if(action)actionEnd=action[0].length
   else {
-    const verb=anyAction.exec(text)
+    const verb=anyAction.exec(local)
     if(verb)actionEnd=verb.index+verb[0].length
   }
   if(actionEnd<0) return []
   const paths = []
   if(action){
-    let rest = text.slice(actionEnd)
+    let rest = local.slice(actionEnd)
     while (rest) {
       const item = /^(?:[`"“「]([^`"”」\r\n]+)[`"”」]|((?:\.?[/\\])?[\p{L}\p{N}_.\\/-]+?\.[a-z0-9]+))(?=$|[\s,，、。！？:：;；?!]|和|与|及|的|中|里|并|然后|这|有|是否|内容|全部)/iu.exec(rest)
       if (!item) break
@@ -73,7 +76,7 @@ export function requestedFiles(input) {
       rest = rest.slice(sep[0].length)
     }
   }
-  const additional=collectExplicitPaths(text,actionEnd)
+  const additional=collectExplicitPaths(local,actionEnd)
   if(additional.rejected)return []
   for(const path of additional.paths)paths.push(path)
   return uniquePaths(paths).slice(0,maxPrefetchFiles)

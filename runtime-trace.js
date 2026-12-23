@@ -1,15 +1,17 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
-import { readdir, readFile } from 'node:fs/promises'
+import { readdir, readFile, rm, stat } from 'node:fs/promises'
 import { delimiter, join } from 'node:path'
 import { homedir } from 'node:os'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { traceRootDir } from './runtime-trace-core.mjs'
 
-let traceBase = join(homedir(), '.dsh', 'plugin-data', 'dsh-flow', 'runtime-traces')
+const defaultTraceBase = join(homedir(), '.dsh', 'plugin-data', 'dsh-flow', 'runtime-traces')
+let traceBase = defaultTraceBase
 let active = 0
 let savedEnvironment
 const activeReleases = new Set()
-const trackedKeys = ['NODE_OPTIONS', 'DSH_FLOW_TRACE_BASE', 'DSH_FLOW_TRACE_ROOT', 'PYTHONPATH', 'RUBYLIB', 'RUBYOPT', 'PHP_INI_SCAN_DIR']
+const activeRoots = new Map()
+const trackedKeys = ['NODE_OPTIONS', 'DSH_FLOW_TRACE_BASE', 'DSH_FLOW_TRACE_ROOTS', 'DSH_FLOW_TRACE_ROOT', 'PYTHONPATH', 'RUBYLIB', 'RUBYOPT', 'PHP_INI_SCAN_DIR']
 const hookDir = fileURLToPath(new URL('./runtime-trace/', import.meta.url))
 const hookUrl = pathToFileURL(fileURLToPath(new URL('./runtime-trace-hook.mjs', import.meta.url))).href
 const pythonHookDir = join(hookDir, 'python')
@@ -18,7 +20,7 @@ const phpHookFile = join(hookDir, 'php', 'runtime-trace-php.php')
 const shellTools = new Set(['bash', 'pwsh', 'powershell', 'sh', 'zsh', 'cmd', 'shell'])
 
 export function configureRuntimeTrace(pluginDataDir) {
-  if (typeof pluginDataDir === 'string' && pluginDataDir) traceBase = join(pluginDataDir, 'runtime-traces')
+  traceBase = typeof pluginDataDir === 'string' && pluginDataDir ? join(pluginDataDir, 'runtime-traces') : defaultTraceBase
 }
 
 export function isTracedShellTool(name) {
@@ -26,8 +28,9 @@ export function isTracedShellTool(name) {
 }
 
 function restoreEnvironment() {
+  if (!savedEnvironment) return
   for (const key of trackedKeys) {
-    const value = savedEnvironment?.[key]
+    const value = savedEnvironment[key]
     if (value === undefined) delete process.env[key]
     else process.env[key] = value
   }
@@ -62,6 +65,20 @@ function ensurePhpHookConfig() {
   }
 }
 
+function applyActiveRoot() {
+  const values = [...activeRoots.values()]
+  const latest = values.at(-1)
+  if (latest) {
+    process.env.DSH_FLOW_TRACE_ROOT = latest
+    const roots = [...new Set(values.filter(root => typeof root === 'string' && root))]
+    if (roots.length > 1) process.env.DSH_FLOW_TRACE_ROOTS = JSON.stringify(roots)
+    else delete process.env.DSH_FLOW_TRACE_ROOTS
+  } else {
+    delete process.env.DSH_FLOW_TRACE_ROOT
+    delete process.env.DSH_FLOW_TRACE_ROOTS
+  }
+}
+
 export function enterRuntimeTraceEnvironment(root) {
   if (active === 0) {
     savedEnvironment = {}
@@ -70,15 +87,11 @@ export function enterRuntimeTraceEnvironment(root) {
     const current = process.env.NODE_OPTIONS ?? ''
     if (!current.includes(flag)) process.env.NODE_OPTIONS = current ? `${current} ${flag}` : flag
     process.env.DSH_FLOW_TRACE_BASE = traceBase
-    if (root) process.env.DSH_FLOW_TRACE_ROOT = root
-    else delete process.env.DSH_FLOW_TRACE_ROOT
     prependPathValue('PYTHONPATH', pythonHookDir)
     prependPathValue('RUBYLIB', rubyHookDir)
     appendOption('RUBYOPT', '-rdsh_flow_runtime_trace')
     const phpConfigDir = ensurePhpHookConfig()
     if (phpConfigDir) prependPathValue('PHP_INI_SCAN_DIR', phpConfigDir)
-  } else if (root && !process.env.DSH_FLOW_TRACE_ROOT) {
-    process.env.DSH_FLOW_TRACE_ROOT = root
   }
   active++
   let released = false
@@ -87,14 +100,19 @@ export function enterRuntimeTraceEnvironment(root) {
     if (released) return
     released = true
     activeReleases.delete(release)
+    activeRoots.delete(release)
     if (timer) clearTimeout(timer)
     active--
     if (active <= 0) {
       active = 0
       restoreEnvironment()
+    } else {
+      applyActiveRoot()
     }
   }
   activeReleases.add(release)
+  activeRoots.set(release, typeof root === 'string' && root ? root : undefined)
+  applyActiveRoot()
   timer = setTimeout(release, 10 * 60 * 1000)
   timer.unref?.()
   return release
@@ -104,6 +122,7 @@ export function enterRuntimeTraceEnvironment(root) {
 export function releaseAllRuntimeTraceEnvironments() {
   for (const release of [...activeReleases]) release()
   activeReleases.clear()
+  activeRoots.clear()
   active = 0
   restoreEnvironment()
 }
@@ -122,17 +141,26 @@ export async function loadRuntimeTrace(baseDir, cwd) {
   const dir = traceRootDir(baseDir, cwd)
   let files
   try { files = await readdir(dir) } catch { return new Map() }
+  const entries = (await Promise.all(files.filter(name => name.endsWith('.jsonl')).map(async name => {
+    try {
+      const info = await stat(join(dir, name))
+      return info.isFile() ? { name, mtimeMs: info.mtimeMs } : null
+    } catch { return null }
+  }))).filter(Boolean)
+  const cutoff = Date.now() - 7 * 24 * 60 * 60 * 1000
+  await Promise.all(entries.filter(entry => entry.mtimeMs < cutoff).map(entry => rm(join(dir, entry.name), { force: true }).catch(() => {})))
   const pairs = new Map()
-  for (const file of files.filter(name => name.endsWith('.jsonl')).sort().reverse().slice(0, 64)) {
+  for (const { name: file } of entries.filter(entry => entry.mtimeMs >= cutoff).sort((a, b) => b.mtimeMs - a.mtimeMs || b.name.localeCompare(a.name)).slice(0, 64)) {
     let raw
     try { raw = await readFile(join(dir, file), 'utf8') } catch { continue }
-    for (const line of raw.split(/\r?\n/)) {
+    for (const line of raw.split(/\r?\n/).slice(0, 20000)) {
       if (!line) continue
       try {
         const record = JSON.parse(line)
         if (typeof record?.p !== 'string' || typeof record?.c !== 'string' || record.p === record.c) continue
         let children = pairs.get(record.p)
         if (!children) {
+          if (pairs.size >= 4096) continue
           children = new Set()
           pairs.set(record.p, children)
         }

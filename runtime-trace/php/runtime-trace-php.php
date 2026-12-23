@@ -5,9 +5,38 @@ try {
     if (!$base) {
         return;
     }
+    $rootsRaw = getenv('DSH_FLOW_TRACE_ROOTS');
+    $roots = [];
+    if ($rootsRaw) {
+        $parsed = json_decode($rootsRaw, true);
+        if (is_array($parsed)) {
+            foreach ($parsed as $candidate) {
+                if (is_string($candidate) && $candidate !== '') {
+                    $roots[] = $candidate;
+                }
+            }
+        }
+    }
     $root = getenv('DSH_FLOW_TRACE_ROOT');
     if (!$root) {
         $root = getcwd();
+    }
+    $roots[] = $root;
+    $cwdAbs = rtrim(str_replace('\\', '/', realpath(getcwd()) ?: getcwd()), '/');
+    $bestRoot = null;
+    $bestLength = -1;
+    foreach ($roots as $candidate) {
+        $candidateAbs = rtrim(str_replace('\\', '/', realpath($candidate) ?: $candidate), '/');
+        if (strcasecmp($cwdAbs, $candidateAbs) !== 0 && strncasecmp($cwdAbs, $candidateAbs . '/', strlen($candidateAbs) + 1) !== 0) {
+            continue;
+        }
+        if (strlen($candidateAbs) > $bestLength) {
+            $bestRoot = $candidate;
+            $bestLength = strlen($candidateAbs);
+        }
+    }
+    if ($bestRoot !== null) {
+        $root = $bestRoot;
     }
     $rootAbs = rtrim(str_replace('\\', '/', realpath($root) ?: $root), '/');
 
@@ -28,7 +57,7 @@ try {
         }
         $base = basename($rel);
         if (!preg_match('~(?:^|[._-])(?:example|sample|template|dist|schema|defaults?)(?:\.[^.]+)?$|\.(?:example|sample|template|dist)$~i', $base)
-            && preg_match('~(?:^|/)(?:\.env(?:$|\.)|\.envrc$|env\.(?:local|dev|development|test|prod|production|staging)$|\.?(?:credentials?|secrets?|passwords?|api[._-]?keys?|htpasswd|npmrc|pypirc|netrc|git-credentials)(?:\.[^/]+)?$|\.?(?:auth|login|token|passwd|shadow)(?:\.(?:json|ya?ml|toml|ini|conf|config|properties|txt|env|xml|cfg|local|dev|prod|production|staging))?$|(?:.*[-_.])?service[-_]?account(?:[-_.][^/]*)?\.json$|application_default_credentials\.json$|id_(?:rsa|dsa|ecdsa|ed25519)(?:\.[^/]+)?$|.*\.(?:pem|key|p12|pfx|jks|keystore|truststore|ppk|kdbx|kdb|gpg|pgp|age|p8)$|.*\.tfstate(?:\.backup)?$)~i', $rel)) {
+            && preg_match('~(?:^|/)(?:\.env(?:$|\.)|\.envrc$|env\.(?:local|dev|development|test|prod|production|staging)$|\.?(?:credentials?|secrets?|passwords?|api[._-]?keys?|htpasswd|npmrc|pypirc|netrc|git-credentials)(?:\.[^/]+)?$|\.?(?:auth|login|token|passwd|shadow)(?:\.(?:json|ya?ml|toml|ini|conf|config|properties|txt|env|xml|cfg|local|dev|prod|production|staging))?$|(?:.*[-_.])?service[-_]?account(?:[-_.][^/]*)?\.json$|application_default_credentials\.json$|id_(?:rsa|dsa|ecdsa|ed25519)(?:\.[^/]+)?$|.*\.(?:pem|key|p12|pfx|jks|keystore|truststore|ppk|kdbx|kdb|gpg|pgp|asc|age|p8)$|.*\.tfstate(?:\.backup)?$)~i', $rel)) {
             return null;
         }
         if (!preg_match('~\\.(?:txt|md|mdx|csv|tsv|json|jsonc|js|ts|py|pyi|jsx|tsx|mjs|cjs|vue|svelte|astro|css|scss|sass|less|html|xml|yaml|yml|toml|ini|log|go|rs|rb|php|java|kt|kts|scala|cs|swift|dart|c|h|cc|cpp|cxx|hpp|hh|lua|ex|exs|erl|hs|clj|sh|bash|sql|proto|graphql|gql)$~i', $rel)) {

@@ -11,7 +11,8 @@ export function sanitizeBriefText(text) {
     .replace(/\b(?:sk|pk|ghp|gho|ghu|github_pat|xox[baprs]|AKIA)[-_A-Za-z0-9]{8,}\b/gi,'[密钥已脱敏]')
     .replace(/\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g,'[令牌已脱敏]')
     .replace(/\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g,'[邮箱已脱敏]')
-    .replace(/\b(?:token|secret|password|passwd|api[_-]?key|credential)\s*[:=：]\s*['"]?[^\s'"，,；;]{3,}/gi,'[凭据已脱敏]')
+    .replace(/\b(?:(?:[A-Za-z0-9_.-]*[_.-])?pass|(?:[A-Za-z0-9_.-]*)(?:passwords?|passwd|passphrase|passcode|tokens?|secrets?|api[_-]?keys?|credentials?|authorization))\s*[:=：]\s*(?:(?:bearer|basic|token|digest)\s+)?(?:"[^"\r\n]{1,300}"|'[^'\r\n]{1,300}'|[^\s'"，,；;]{3,})/gi,'[凭据已脱敏]')
+    .replace(/(?<![A-Za-z0-9])[A-Za-z0-9_.-]*[a-z0-9]Pass\s*[:=：]\s*(?:(?:bearer|basic|token|digest)\s+)?(?:"[^"\r\n]{1,300}"|'[^'\r\n]{1,300}'|[^\s'"，,；;]{3,})/g,'[凭据已脱敏]')
     .replace(/\b(?:https?|ftp):\/\/[^\s)）]+/gi,'[链接已脱敏]')
     .replace(/\s+/g,' ').trim()
 }

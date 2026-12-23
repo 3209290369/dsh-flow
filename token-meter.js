@@ -47,7 +47,7 @@ export function meterContext(meter, session) {
     if (!measured || !Number.isSafeInteger(measured.totalTokens) || measured.totalTokens < 0) return undefined
     return {
       totalTokens: measured.totalTokens,
-      surfaceTokens: Number.isSafeInteger(measured.surfaceTokens) ? measured.surfaceTokens : undefined,
+      surfaceTokens: Number.isSafeInteger(measured.surfaceTokens) && measured.surfaceTokens >= 0 ? measured.surfaceTokens : undefined,
       baseline: measured.baseline?.kind,
     }
   } catch {

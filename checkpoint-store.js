@@ -3,7 +3,9 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { validTestCommand } from './commands.js'
 import { isBlockedPath } from './sensitive.js'
+import { isRecord, asRecord, asNonNegativeInt, validCoverage } from './guards.js'
 import { taskBriefLimit, taskConstraintLimit, sanitizeBriefText } from './task-brief.js'
+import { autoAcceptanceProblem } from './plan-audit.js'
 
 export const digest = text => createHash('sha256').update(text).digest('hex')
 export const initial = () => ({ calls:0, failures:0, repeats:0, retries:0, reads:0, groupedReads:0,
@@ -15,10 +17,15 @@ export const initial = () => ({ calls:0, failures:0, repeats:0, retries:0, reads
   providerInputTokens:0, providerOutputTokens:0, providerCacheReadTokens:0, providerCacheWriteTokens:0,
   meteredContextTokens:0, meteredProviderTurns:0,
   unknownChecks:0, timedCalls:0, toolMs:0, batchMs:0, batchReads:0, reused:0, batchCharsRemoved:0 })
-export const safeFile = path => typeof path==='string' && /^[\p{L}\p{N} ._()/:\\-]{1,180}$/u.test(path) && !isBlockedPath(path)
-export const safeReport = path => safeFile(path)&&typeof path==='string'&&!/^(?:[a-z]:|[/\\])/i.test(path)&&!path.split(/[\\/]/).includes('..')
+const workspaceRelative = path => typeof path==='string' && !path.includes(':') && /^[\p{L}\p{N} ._()/:\\-]{1,180}$/u.test(path) &&
+  !/^(?:[a-z]:|[/\\])/i.test(path) && !path.split(/[\\/]/).includes('..')
+export const safeFile = path => workspaceRelative(path) && !isBlockedPath(path)
+export const safeReport = path => safeFile(path)
+const safeEvidenceTest = value => safeFile(value) || (typeof value === 'string' && /^plan:[a-f0-9]{1,64}$/i.test(value))
 const envLimit=(name,fallback,min,max)=>{
-  const value=Number(process.env[name])
+  const raw=process.env[name]
+  if(typeof raw!=='string'||!raw.trim())return fallback
+  const value=Number(raw)
   return Number.isFinite(value)?Math.max(min,Math.min(max,Math.floor(value))):fallback
 }
 export const historyLimit=()=>envLimit('DSH_FLOW_MAX_HISTORY',32,4,100)
@@ -26,18 +33,33 @@ export const task = () => ({id:'',turn:0,messageId:'',files:[],outstanding:[],sc
 export const taskKey = s => s.task.id || s.task.messageId || 'turn-'+s.task.turn
 
 export function hydrate(s,data) {
-  for (const key of Object.keys(s.m)) if (Number.isSafeInteger(data[key]) && data[key]>=0) s.m[key]=data[key]
-  const t=data.task??{}
+  if(!isRecord(data))return
+  for (const key of Object.keys(s.m)) {
+    const value=asNonNegativeInt(data[key])
+    if (value!==undefined) s.m[key]=value
+  }
+  const t=asRecord(data.task)
   if (/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(t.id||'')) s.task.id=t.id.toLowerCase()
   if (Number.isSafeInteger(t.turn)) s.task.turn=t.turn
   if (/^[a-z0-9-]{1,80}$/i.test(t.messageId||'')) s.task.messageId=t.messageId
   if (typeof t.failedOp==='string' && /^[a-f0-9]{64}$/.test(t.failedOp)) s.task.failedOp=t.failedOp
   if (Array.isArray(t.outstanding)) s.task.outstanding=t.outstanding.filter(safeFile).slice(-128)
   if(Array.isArray(t.items))s.task.items=t.items.filter(r=>/^[a-f0-9]{64}$/.test(r?.key)&&['accepted','blocked','active'].includes(r.status)&&Array.isArray(r.files)&&r.files.every(safeFile)&&(r.status!=='accepted'||r.files.length)).slice(-32).map(({key,status,files})=>({key,status,files:files.slice(0,8)}))
-  if(Array.isArray(t.plan))s.task.plan=t.plan.filter(item=>typeof item?.title==='string'&&item.title.length>0&&item.title.length<=140&&typeof item.acceptance==='string'&&item.acceptance.length>0&&item.acceptance.length<=300&&Array.isArray(item.dependsOn)&&item.dependsOn.every(id=>Number.isSafeInteger(id)&&id>0)&&Array.isArray(item.files)&&item.files.every(safeFile)&&(item.command===undefined||validTestCommand(item.command))&&(item.coverageReport===undefined||safeReport(item.coverageReport))).slice(0,32).map((item,index)=>({key:digest([index+1,item.title].join('|')),title:item.title,acceptance:item.acceptance,dependsOn:[...new Set(item.dependsOn)].slice(0,32),files:[...new Set(item.files)].slice(0,8),test:!!item.test,command:item.command,autoAccept:!!item.autoAccept,coverageReport:item.coverageReport,coverageRequired:!!item.coverageRequired,minimumCoverage:Number.isFinite(item.minimumCoverage)?Number(item.minimumCoverage):undefined}))
-  if(Array.isArray(t.coverage))s.task.coverage=t.coverage.filter(row=>safeFile(row?.file)&&Number.isFinite(row?.linePercent)).slice(-128).map(row=>({file:row.file,linePercent:Number(row.linePercent),branchPercent:Number.isFinite(row.branchPercent)?Number(row.branchPercent):null,functionPercent:Number.isFinite(row.functionPercent)?Number(row.functionPercent):null,format:typeof row.format==='string'?row.format.slice(0,32):'unknown'}))
+  if(Array.isArray(t.plan))s.task.plan=t.plan.filter(item=>typeof item?.title==='string'&&item.title.length>0&&item.title.length<=140&&typeof item.acceptance==='string'&&item.acceptance.length>0&&item.acceptance.length<=300&&Array.isArray(item.dependsOn)&&item.dependsOn.every(id=>Number.isSafeInteger(id)&&id>0)&&Array.isArray(item.files)&&item.files.every(safeFile)&&(item.command===undefined||validTestCommand(item.command))&&(item.coverageReport===undefined||safeReport(item.coverageReport))&&(item.testReport===undefined||safeReport(item.testReport))).slice(0,32).map((item,index)=>{
+    const test=item.test===true
+    const coverageRequired=test&&item.coverageRequired===true&&(item.minimumCoverage===undefined||validCoverage(item.minimumCoverage))
+    return {
+      key:digest([index+1,item.title].join('|')),title:item.title,acceptance:item.acceptance,
+      dependsOn:[...new Set(item.dependsOn)].filter(id=>id<=index).slice(0,32),files:[...new Set(item.files)].slice(0,8),
+      test,command:test?item.command:undefined,testReport:test?item.testReport?.replaceAll('\\','/'):undefined,
+      autoAccept:item.autoAccept===true&&!autoAcceptanceProblem(item),
+      coverageReport:item.coverageReport?.replaceAll('\\','/'),coverageRequired,
+      minimumCoverage:coverageRequired?item.minimumCoverage:undefined
+    }
+  })
+  if(Array.isArray(t.coverage))s.task.coverage=t.coverage.filter(row=>safeFile(row?.file)&&Number.isFinite(row?.linePercent)&&row.linePercent>=0&&row.linePercent<=100).slice(-128).map(row=>({file:row.file,linePercent:Number(row.linePercent),branchPercent:Number.isFinite(row.branchPercent)&&row.branchPercent>=0&&row.branchPercent<=100?Number(row.branchPercent):null,functionPercent:Number.isFinite(row.functionPercent)&&row.functionPercent>=0&&row.functionPercent<=100?Number(row.functionPercent):null,format:typeof row.format==='string'?row.format.slice(0,32):'unknown'}))
   if(Array.isArray(t.hashes))s.task.hashes=t.hashes.filter(row=>safeFile(row?.file)&&/^[a-f0-9]{64}$/i.test(row?.sha256)).slice(-128).map(({file,sha256})=>({file,sha256:sha256.toLowerCase()}))
-  if(Array.isArray(t.evidence))s.task.evidence=t.evidence.filter(e=>safeFile(e?.file)&&safeFile(e?.test)&&Number.isSafeInteger(e.edit)).slice(-64).map(({file,test,edit,sha256})=>({file,test,edit,...(/^[a-f0-9]{64}$/i.test(sha256||'')?{sha256:sha256.toLowerCase()}:{})}))
+  if(Array.isArray(t.evidence))s.task.evidence=t.evidence.filter(e=>safeFile(e?.file)&&safeEvidenceTest(e?.test)&&Number.isSafeInteger(e.edit)).slice(-64).map(({file,test,edit,sha256})=>({file,test,edit,...(/^[a-f0-9]{64}$/i.test(sha256||'')?{sha256:sha256.toLowerCase()}:{})}))
   if(t.audit&&Array.isArray(t.audit.gaps))s.task.audit={gaps:t.audit.gaps.filter(Number.isSafeInteger).slice(0,32),checks:Number(t.audit.checks)||0,pending:Number(t.audit.pending)||0}
   if(Array.isArray(t.checked))s.task.checked=t.checked.filter(safeFile).slice(-128)
   if (['partial','suite','unknown','configured'].includes(t.scope)) s.task.scope=t.scope
@@ -48,7 +70,7 @@ export function hydrate(s,data) {
   if (/^[\w.-]{1,64}$/.test(t.lastError||'')) s.task.lastError=t.lastError
   if (typeof t.brief==='string') s.task.brief=sanitizeBriefText(t.brief).slice(0,taskBriefLimit)
   if (Array.isArray(t.constraints)) s.task.constraints=[...new Set(t.constraints.filter(x=>typeof x==='string'&&x.trim()).map(x=>sanitizeBriefText(x).slice(0,160)).filter(Boolean))].slice(0,taskConstraintLimit)
-  s.task.reminded=!!s.m.pending && (t.reminded??s.m.reminders>0)
+  s.task.reminded=!!s.m.pending && !!(t.reminded??s.m.reminders>0)
   s.resume=!!(s.task.turn || s.m.calls || s.m.batches)
 }
 export function emptyState() {
@@ -109,7 +131,7 @@ export async function restore(s,path) {
         if (!entry?.task) continue
         const slot=emptyState()
         hydrate(slot,entry)
-        fresh.history.push({task:slot.task,pending:slot.m.pending})
+        if(slot.task.turn||slot.task.brief||slot.task.id||slot.task.messageId) fresh.history.push({task:slot.task,pending:slot.m.pending})
       }
       // Only buffered statistics can still be dirty here. Task transitions are committed immediately.
       if (s.dirty && !s.recovered) {

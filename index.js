@@ -1,11 +1,14 @@
 import './runtime.js'
+import { asArray } from './guards.js'
 import {learn,persist} from './adaptive.js'
 import {review,startTurn} from './review.js'
-import {begin,configureAnchorCache,encode,flushAnchorCache,interrupt,memory,restoreAnchorCache} from './engine.js'
+import {begin,configureAnchorCache,encode,flushAnchorCache,interrupt,invalidate,memory,restoreAnchorCache} from './engine.js'
 import {configureTokenMeter,meterContext,tokenDelta,tokenMeterOf} from './token-meter.js'
 import { tracker } from './tracker.js'
-import { registerWorkflow, prefetch, rememberReads, nativeRead, resetReads, resetFocusState, resetReadCursors } from './workflow.js'
+import { registerWorkflow, prefetch, rememberReads, resetReads, resetFocusState, resetReadCursors } from './workflow.js'
+import { nativeReadDetailed } from './src/workflow/native-read.js'
 import { configureRuntimeTrace, enterRuntimeTraceEnvironment, isTracedShellTool, releaseAllRuntimeTraceEnvironments } from './runtime-trace.js'
+import { clearBuildManifestCache } from './build-manifests.js'
 import { registerHostConcurrency } from './host-limiter.js'
 import { registerLiveModelLimit, releaseModelConcurrency, runtimeContinuationContexts } from './host-runtime.js'
 
@@ -56,6 +59,9 @@ export function install(ctx,journal) {
     traceReleases.clear()
     releaseAllRuntimeTraceEnvironments()
     releaseModelConcurrency()
+    configureTokenMeter()
+    configureRuntimeTrace()
+    clearBuildManifestCache()
   })
   registerWorkflow(ctx,journal)
   ctx.systemPrompt.section({name,order:41,text:instructions})
@@ -70,7 +76,7 @@ export function install(ctx,journal) {
     if(disposed)return decision
     begin(event.agent,event.step,event.messages?.some(m=>m.source?.kind==='user'))
     const hasUser=decision.messages?.some?.(m=>m.role==='user'&&m.source?.kind==='user')
-    if(hasUser&&userTurns.get(event.agent)!==event.turn){
+    if(hasUser&&event.agent&&userTurns.get(event.agent)!==event.turn){
       resetReadCursors(event.agent)
       userTurns.set(event.agent,event.turn)
     }
@@ -78,7 +84,7 @@ export function install(ctx,journal) {
     try { enriched=await journal.step(event,decision,()=>resetFocusState(event.agent)) ?? decision }
     catch { resetFocusState(event.agent); return decision }
     if(disposed)return decision
-    const userMessage=[...(event.messages??[])].reverse().find(m=>m?.role==='user'&&m?.source?.kind==='user'&&Array.isArray(m.content)&&m.content.some(x=>x?.type==='text'))
+    const userMessage=[...asArray(event.messages)].reverse().find(m=>m?.role==='user'&&m?.source?.kind==='user'&&Array.isArray(m.content)&&m.content.some(x=>x?.type==='text'))
     if(userMessage?.source?.kind==='user' && event.agent){
       await learn(event.agent,journal.dir).catch(()=>{})
       const latestText=userMessage.content.filter(x=>x?.type==='text').map(x=>x.text).join('\n')
@@ -86,14 +92,15 @@ export function install(ctx,journal) {
     }
     if(disposed)return decision
     const userText=userMessage?.content?.filter(x=>x?.type==='text').map(x=>x.text).join('\n')
-    let index=userMessage?decision.messages.indexOf(userMessage):-1
-    if(index<0&&userText)index=decision.messages.findIndex(m=>m?.role==='user'&&m?.source?.kind==='user'&&
+    const decisionMessages=Array.isArray(decision.messages)?decision.messages:[]
+    let index=userMessage?decisionMessages.indexOf(userMessage):-1
+    if(index<0&&userText)index=decisionMessages.findIndex(m=>m?.role==='user'&&m?.source?.kind==='user'&&
       (Array.isArray(m.content)?m.content:[]).filter(x=>x?.type==='text').map(x=>x.text).join('\n')===userText)
     const withRuntimeContinuation=async value=>{
       if(disposed||!value||!event.agent)return value
       const extra=await runtimeContinuationContexts(ctx.tools,event.agent,value,event.signal).catch(()=>[])
       if(disposed)return decision
-      return extra.length?{...value,messages:[...(value.messages??[]),...extra]}:value
+      return extra.length?{...value,messages:[...asArray(value.messages),...extra]}:value
     }
     if (index<0) return withRuntimeContinuation(enriched)
     const nextDecision=await prefetch(ctx.tools,event,enriched,journal,enriched.messages[index])
@@ -150,7 +157,7 @@ export function install(ctx,journal) {
       const shellLog=['pwsh','bash'].includes(exec.name)&&!result.isError&&result.value?.exitCode===0&&/^(?:Get-Content|cat|tail|head)\s+[\w./-]+\.log$/i.test(exec.arguments?.command??'')
       if (!late && agent && !shellLog && !['read','glob','grep','ls','search','flow_read','flow_read_next','flow_progress'].includes(exec.name)) {
         if(['edit','write','apply_patch'].includes(exec.name)) {
-          const state=memory(agent);state.epoch++;state.controller?.abort();state.suggestions.clear();state.symbols?.clear();resetReadCursors(agent)
+          if(!result.isError){invalidate(agent,true,{keepAnchors:true});resetReadCursors(agent)}
         } else interrupt(agent)
         if (exec.name==='compress') resetReads(agent)
       }
@@ -158,12 +165,13 @@ export function install(ctx,journal) {
       const started=starts.get(exec)
       const elapsed=started===undefined ? undefined : performance.now()-started
       const current=!late && epochs.get(exec)===memory(agent).epoch
-      const hit=current && rememberReads(exec,result)
       const original=decision
-      decision=nativeRead(exec,result,decision)
+      const native=nativeReadDetailed(exec,result,decision)
+      decision=native.decision
       const normalized=decision
+      const hit=current && !native.contentChanged && rememberReads(exec,result)
       let reused=false
-      if(current && agent && !result.isError && original.content===undefined && !Object.hasOwn(original,'value')){
+      if(current && agent && !result.isError && !native.contentChanged && original.content===undefined && !Object.hasOwn(original,'value')){
         const item=result.content?.length===1 && result.content[0]
         const file=exec.arguments?.file_path
         const log=shellLog||['grep','glob','search','ls'].includes(exec.name)
@@ -171,7 +179,7 @@ export function install(ctx,journal) {
         const force=exec.arguments?.offset!==undefined||exec.arguments?.limit!==undefined
         if((exec.name==='read' && file && body) || (log && item?.type==='text')){
           const delta=encode(agent,log?exec.name+':'+JSON.stringify(exec.arguments):file,log?item.text:body,
-            {force,log,partial:!log && original===decision})
+            {force,log,partial:!log && !/\(End of file - total \d+ lines\)\s*$/.test(body)})
           if(delta){
             const text=JSON.stringify({path:file,...delta})
             if(text.length<item.text.length){decision={...decision,content:[{type:'text',text}]};reused=true}

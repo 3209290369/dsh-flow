@@ -13,7 +13,28 @@ def _install():
     base = os.environ.get("DSH_FLOW_TRACE_BASE")
     if not base:
         return
-    root = os.path.abspath(os.environ.get("DSH_FLOW_TRACE_ROOT") or os.getcwd())
+    raw_roots = os.environ.get("DSH_FLOW_TRACE_ROOTS")
+    candidates = []
+    if raw_roots:
+        try:
+            parsed = json.loads(raw_roots)
+            if isinstance(parsed, list):
+                candidates.extend(item for item in parsed if isinstance(item, str) and item)
+        except Exception:
+            pass
+    fallback = os.environ.get("DSH_FLOW_TRACE_ROOT") or os.getcwd()
+    candidates.append(fallback)
+    cwd_abs = os.path.abspath(os.getcwd())
+    best_root = None
+    for candidate in candidates:
+        try:
+            candidate_abs = os.path.abspath(candidate)
+            common = os.path.commonpath([candidate_abs, cwd_abs])
+        except Exception:
+            continue
+        if os.path.normcase(common) == os.path.normcase(candidate_abs) and (best_root is None or len(candidate_abs) > len(best_root)):
+            best_root = candidate_abs
+    root = best_root or os.path.abspath(fallback)
     excluded = re.compile(r"(?:^|/)(?:node_modules|vendor|dist|build|\.git|coverage)/", re.I)
     sensitive = re.compile(
         r"(?:^|/)(?:\.env(?:$|\.)|\.envrc$|env\.(?:local|dev|development|test|prod|production|staging)$|"
@@ -21,7 +42,7 @@ def _install():
         r"\.?(?:auth|login|token|passwd|shadow)(?:\.(?:json|ya?ml|toml|ini|conf|config|properties|txt|env|xml|cfg|local|dev|prod|production|staging))?$|"
         r"(?:.*[-_.])?service[-_]?account(?:[-_.][^/]*)?\.json$|application_default_credentials\.json$|"
         r"id_(?:rsa|dsa|ecdsa|ed25519)(?:\.[^/]+)?$|"
-        r".*\.(?:pem|key|p12|pfx|jks|keystore|truststore|ppk|kdbx|kdb|gpg|pgp|age|p8)$|"
+        r".*\.(?:pem|key|p12|pfx|jks|keystore|truststore|ppk|kdbx|kdb|gpg|pgp|asc|age|p8)$|"
         r".*\.tfstate(?:\.backup)?$)",
         re.I,
     )
@@ -41,6 +62,7 @@ def _install():
     )
     pending = set()
     closed = [False]
+    written = [0]
 
     def normalize(file):
         if not root or not file or not isinstance(file, str):
@@ -66,6 +88,7 @@ def _install():
             return
         lines = list(pending)
         pending.clear()
+        written[0] += len(lines)
         try:
             os.makedirs(trace_dir, exist_ok=True)
             with open(trace_file, "a", encoding="utf-8") as handle:
@@ -84,7 +107,7 @@ def _install():
             pending.add(json.dumps({"p": p, "c": c}, separators=(",", ":")))
             if len(pending) >= 50:
                 flush()
-            if len(pending) >= 1000:
+            if written[0] + len(pending) >= 1000:
                 closed[0] = True
         except Exception:
             pass

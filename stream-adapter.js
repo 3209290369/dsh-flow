@@ -2,6 +2,7 @@
 // tools.executeStream(request) -> AsyncIterable<{callId,delta?|result?,final?}>
 // Complete result chunks remain compatible with tools.execute; delta chunks are
 // surfaced separately so the current DSH contract can keep using cursors.
+import { asArray } from './guards.js'
 export function supportsToolStream(tools) {
   return typeof tools?.executeStream==='function'
 }
@@ -9,7 +10,7 @@ export function supportsToolStream(tools) {
 export async function* executeToolStream(tools,request) {
   if(!supportsToolStream(tools)){
     const response=await tools.execute(request)
-    for(const row of response?.results??[])yield {callId:row.callId,result:row.result,final:true,source:'batch'}
+    for(const row of asArray(response?.results))yield {callId:row.callId,result:row.result,final:true,source:'batch'}
     return
   }
   const stream=tools.executeStream(request)

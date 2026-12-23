@@ -1,7 +1,9 @@
 name: Test
 
 on:
+  workflow_call:
   push:
+    tags-ignore: ['v*']
   pull_request:
 
 jobs:
@@ -27,3 +29,5 @@ jobs:
       - run: node -e "Promise.all([import('typescript'),import('esbuild')]).then(()=>console.log('typescript/esbuild ready'))"
       - run: npm test
       - run: node --test analyzers.integration.test.mjs
+        env:
+          REQUIRE_ANALYZERS: '1'

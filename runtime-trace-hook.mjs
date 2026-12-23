@@ -2,15 +2,16 @@ import * as NodeModule from 'node:module'
 import { appendFileSync, mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { normalizeTracePath, traceRootDir } from './runtime-trace-core.mjs'
+import { normalizeTracePath, selectTraceRoot, traceRootDir } from './runtime-trace-core.mjs'
 
 const base = process.env.DSH_FLOW_TRACE_BASE
 if (base) {
-  const root = process.env.DSH_FLOW_TRACE_ROOT || process.cwd()
+  const root = selectTraceRoot(process.env.DSH_FLOW_TRACE_ROOTS, process.env.DSH_FLOW_TRACE_ROOT, process.cwd())
   const traceDir = traceRootDir(base, root)
   const traceFile = join(traceDir, `${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}.jsonl`)
   const pending = new Set()
   let closed = false
+  let written = 0
   const flush = () => {
     if (!pending.size) return
     const lines = []
@@ -21,6 +22,7 @@ if (base) {
     try {
       mkdirSync(traceDir, { recursive: true })
       appendFileSync(traceFile, `${lines.join('\n')}\n`)
+      written += lines.length
     } catch { /* Tracing is best-effort and never affects the traced process. */ }
   }
   const record = (parent, resolved) => {
@@ -30,8 +32,8 @@ if (base) {
       const c = normalizeTracePath(root, resolved)
       if (!p || !c || p === c) return
       pending.add(JSON.stringify({ p, c }))
+      if (written + pending.size >= 10000) closed = true
       if (pending.size >= 50) flush()
-      if (pending.size >= 1000) closed = true
     } catch { /* Ignore unreadable or unusual module URLs. */ }
   }
 

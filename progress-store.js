@@ -2,9 +2,12 @@ import { createHash, randomUUID } from 'node:crypto'
 import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { locked, digest, hydrate, emptyState, taskKey, historyLimit } from './checkpoint-store.js'
+import { sanitizeContent } from './sensitive.js'
 
 const notesLimit=()=>{
-  const value=Number(process.env.DSH_FLOW_MAX_NOTES)
+  const raw=process.env.DSH_FLOW_MAX_NOTES
+  if(typeof raw!=='string'||!raw.trim())return 64
+  const value=Number(raw)
   return Number.isFinite(value)?Math.max(4,Math.min(200,Math.floor(value))):64
 }
 
@@ -46,7 +49,7 @@ async function readJson(path){
 }
 
 async function writeJsonAtomic(path,data,{dir,lock=true,signal}={}){
-  await mkdir(dir||join(path,'..'),{recursive:true})
+  await mkdir(dir||dirname(path),{recursive:true})
   const write=async()=>{
     const temp=`${path}.${randomUUID()}.tmp`
     try{
@@ -58,10 +61,12 @@ async function writeJsonAtomic(path,data,{dir,lock=true,signal}={}){
   else await write()
 }
 
+const cleanNote = value => sanitizeContent(String(value ?? '')).slice(0,1500)
+
 function noteEntries(saved){
   if(!saved)return []
-  if(Array.isArray(saved.notes))return saved.notes.filter(x=>x&&typeof x.note==='string')
-  if(typeof saved.note==='string')return [saved]
+  if(Array.isArray(saved.notes))return saved.notes.filter(x=>x&&typeof x.note==='string').map(x=>({...x,note:cleanNote(x.note)}))
+  if(typeof saved.note==='string')return [{...saved,note:cleanNote(saved.note)}]
   return []
 }
 
@@ -86,15 +91,23 @@ export async function loadNotes(agent,dir){
 export async function loadNote(agent,dir,taskId,{taskBrief}={}){
   const saved=await loadNotes(agent,dir)
   if(!saved)return null
-  if(!taskId)return saved
+  if(!taskId){
+    if(typeof saved.note==='string')return {...saved,note:cleanNote(saved.note)}
+    const entries=noteEntries(saved)
+    return entries.length?newest(entries):saved
+  }
   const entries=noteEntries(saved)
   if(!entries.length)return null
   const byTask=entries.filter(x=>x.taskId===taskId)
   if(taskBrief){
-    const exact=entries.filter(x=>(x.taskBrief||'')===taskBrief)
+    const exact=byTask.filter(x=>(x.taskBrief||'')===taskBrief)
     if(exact.length)return newest(exact)
   }
   if(byTask.length)return newest(byTask)
+  if(taskBrief){
+    const sameBrief=entries.filter(x=>(x.taskBrief||'')===taskBrief)
+    if(sameBrief.length)return newest(sameBrief)
+  }
   return null
 }
 
@@ -103,7 +116,7 @@ export async function saveNote(agent,dir,{note,taskId,taskBrief},signal){
   if(!notePath)throw Error('当前会话缺少标识，无法访问进度。')
   await mkdir(dir,{recursive:true})
   await mkdir(dirname(notePath),{recursive:true})
-  const entry={savedAt:new Date().toISOString(),note,...(taskId?{taskId}:{}),...(taskBrief?{taskBrief}:{})}
+  const entry={savedAt:new Date().toISOString(),note:cleanNote(note),...(taskId?{taskId}:{}),...(taskBrief?{taskBrief}:{})}
   await locked(notePath,async()=>{
     let old=await readJson(notePath).catch(()=>null)
     // 首次升级时把当前会话的旧版备注并入共享工作区文件。
@@ -113,32 +126,54 @@ export async function saveNote(agent,dir,{note,taskId,taskBrief},signal){
     let data=entry
     if(taskId){
       const notes=noteEntries(old)
-      const sameTask=x=>x.taskId===taskId && (!taskBrief || !x.taskBrief || x.taskBrief===taskBrief)
+      // One saved note per task id: a newer note replaces any stale brief
+      // variant left by an earlier save for the same task.
+      const sameTask=x=>x.taskId===taskId
       data={version:2,notes:[...notes.filter(x=>!sameTask(x)),entry].slice(-notesLimit())}
+    } else if(projectNote) {
+      // A workspace-level save without a task id must not drop notes owned by
+      // concrete tasks stored in the shared project notes file.
+      const notes=noteEntries(old).filter(x=>x.taskId)
+      if(notes.length)data={version:2,savedAt:entry.savedAt,note:entry.note,notes:[...notes,entry].slice(-notesLimit())}
     }
     await writeJsonAtomic(notePath,data,{dir,lock:false,signal})
   })
 }
 
-export async function clearNotes(agent,dir,{scope='workspace',taskId}={}){
-  const {notePath,projectNote,sessionNote}=progressPaths(agent,dir)
+export async function clearNotes(agent,dir,{scope='workspace',taskId,taskBrief}={}){
+  const {notePath,projectNote,sessionNote,projectProgress}=progressPaths(agent,dir)
   if(scope==='session'){
     if(sessionNote)await rm(sessionNote,{force:true})
     return
   }
   if(scope==='task'){
-    if(!projectNote||!taskId)return
-    await locked(projectNote,async()=>{
-      const saved=await readJson(projectNote).catch(()=>null)
-      const entries=noteEntries(saved)
-      const remaining=entries.filter(entry=>entry.taskId!==taskId)
-      if(remaining.length===entries.length)return
-      if(remaining.length)await writeJsonAtomic(projectNote,{version:2,notes:remaining.slice(-notesLimit())},{dir,lock:false})
-      else await rm(projectNote,{force:true})
-    })
+    if(!taskId)return
+    const clearTaskFromNote=async path=>{
+      if(!path)return
+      await mkdir(dirname(path),{recursive:true})
+      await locked(path,async()=>{
+        const saved=await readJson(path)
+        if(!saved)return
+        const entries=noteEntries(saved)
+        if(!entries.length)return
+        const keep=Array.isArray(saved.notes)
+          ? entries.filter(entry=>entry.taskId!==taskId)
+          : entries.filter(entry=>!(entry.taskId===taskId||!entry.taskId||(taskBrief&&entry.taskBrief===taskBrief)))
+        if(keep.length===entries.length)return
+        if(!keep.length){await rm(path,{force:true});return}
+        if(Array.isArray(saved.notes)){
+          const top=keep.find(entry=>!entry.taskId)
+          const data={version:2,notes:keep.slice(-notesLimit())}
+          if(top){data.savedAt=top.savedAt;data.note=top.note}
+          await writeJsonAtomic(path,data,{dir,lock:false})
+        } else await writeJsonAtomic(path,keep[0],{dir,lock:false})
+      })
+    }
+    await clearTaskFromNote(projectNote)
+    if(sessionNote!==projectNote)await clearTaskFromNote(sessionNote)
     return
   }
-  for(const path of new Set([notePath,sessionNote].filter(Boolean))){
+  for(const path of new Set([notePath,sessionNote,projectProgress].filter(Boolean))){
     await rm(path,{force:true})
   }
 }
@@ -159,18 +194,20 @@ export async function hydrateSharedProgress(state,agent,dir){
   const saved=await loadSharedProgress(agent,dir)
   if(!saved||!saved.task)return false
   const preview=emptyState()
-  hydrate(preview,{calls:0,task:saved.task})
+  const savedPending=boundedPending(saved.pending)
+  hydrate(preview,{calls:0,pending:savedPending,task:saved.task})
   if(!preview.task.turn&&!preview.task.brief)return false
   Object.assign(state,emptyState())
   state.task=preview.task
-  state.m.pending=boundedPending(saved.pending)
+  state.m.pending=savedPending
   const history=[]
   if(Array.isArray(saved.history)){
     for(const entry of saved.history.slice(-historyLimit())){
       if(!entry?.task)continue
       const slot=emptyState()
-      hydrate(slot,{calls:0,task:entry.task})
-      if(slot.task.turn||slot.task.brief)history.push({task:slot.task,pending:boundedPending(entry.pending)})
+      const itemPending=boundedPending(entry.pending)
+      hydrate(slot,{calls:0,pending:itemPending,task:entry.task})
+      if(slot.task.turn||slot.task.brief)history.push({task:slot.task,pending:itemPending})
     }
   }
   state.history=history.filter(x=>taskKey(x)!==taskKey(state)).slice(-historyLimit())
@@ -187,7 +224,7 @@ export async function hydrateSharedProgress(state,agent,dir){
 
 export async function saveSharedProgress(agent,dir,state){
   const {projectProgress}=progressPaths(agent,dir)
-  if(!projectProgress||(!state.task.turn&&!state.task.brief&&!state.history.length))return false
+  if(!projectProgress||(!state.task.turn&&!state.task.brief))return false
   await mkdir(join(dir,'projects'),{recursive:true})
   await locked(projectProgress,async()=>{
     const old=await readJson(projectProgress).catch(()=>null)
@@ -195,6 +232,7 @@ export async function saveSharedProgress(agent,dir,state){
     const add=item=>{
       if(!item?.task)return
       const key=taskKey(item)
+      merged.delete(key)
       merged.set(key,{task:structuredClone(item.task),pending:boundedPending(item.pending)})
     }
     if(Array.isArray(old?.history))for(const item of old.history)add(item)
@@ -225,8 +263,9 @@ export async function clearSharedProgress(agent,dir){
 export async function clearSharedTask(agent,dir,taskId){
   const {projectProgress}=progressPaths(agent,dir)
   if(!projectProgress||!taskId)return
+  await mkdir(dirname(projectProgress),{recursive:true})
   await locked(projectProgress,async()=>{
-    const saved=await readJson(projectProgress).catch(()=>null)
+    const saved=await readJson(projectProgress)
     if(!saved)return
     const entries=[...(Array.isArray(saved.history)?saved.history:[]),...(saved.task?[{task:saved.task,pending:saved.pending}]:[])]
     const remaining=entries.filter(entry=>taskKey(entry)!==taskId)

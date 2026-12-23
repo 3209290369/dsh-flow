@@ -1,4 +1,23 @@
-import { testIntent, coverageIntent, reportingIntent, dependencyRestriction, uiSemanticIntent } from './multilingual.js'
+import { testIntent, testRunIntent, coverageIntent, reportingIntent, dependencyRestriction, uiSemanticIntent } from './multilingual.js'
+import { validCoverage } from './guards.js'
+import { validTestCommand } from './commands.js'
+
+// Use the same decision at creation, audit, restore and execution time.
+// An opt-in flag alone is not evidence that the criterion is measurable.
+export function autoAcceptanceProblem(item) {
+  if(item.autoAccept!==true || item.test!==true || !validTestCommand(item.command) ||
+     item.coverageRequired!==true || !validCoverage(item.minimumCoverage) ||
+     !Array.isArray(item.files) || !item.files.length || !item.files.every(f=>typeof f==='string'&&f.trim())) {
+    return '自动验收需要目标文件、显式测试命令和明确最低覆盖率。'
+  }
+  const text=typeof item.acceptance==='string'?item.acceptance.trim():''
+  const clauses=text.split(/[,，;；。\n]|并且|且|\band\b/iu).map(part=>part.trim()).filter(Boolean)
+  const measurable=part=>coverageIntent.test(part)||testRunIntent.test(part)||part.includes(item.command)
+  if(!clauses.length || uiSemanticIntent.test(text) || !clauses.every(measurable)) {
+    return '语义验收不能设置自动验收；请将其与测试及覆盖率条件分开。'
+  }
+  return null
+}
 
 // Derive labels from session history. Never persist the original user request.
 export const namedFiles=label=>label.match(/(?<![\w./\\:-])(?:[\w-]+\/)*[\w-]+\.(?:js|ts|jsx|tsx|cjs|mjs|vue|py|html|css|json|md|txt|go|rs|java|kt|cs|rb|php|yaml|yml|log)(?!(?:[\w/\\-]|\.[\w/\\-]))/gi)??[]
@@ -27,6 +46,9 @@ function requirementsFrom(text){
 
 export function auditPlan(text,plan=[]) {
   if(!Array.isArray(plan)||!plan.length||!text)return []
+  const source=String(text??'')
+  const filesOf=item=>Array.isArray(item?.files)?item.files.filter(file=>typeof file==='string'&&file):[]
+  const depsOf=item=>Array.isArray(item?.dependsOn)?item.dependsOn:[]
   const findings=[]
   const planned=plan.map((item,index)=>({...item,id:index+1}))
   const verification=item=>{
@@ -34,11 +56,11 @@ export function auditPlan(text,plan=[]) {
     return !!(item.test||item.command||testIntent.test(text))
   }
   const reporting=item=>reportingIntent.test(`${item.title} ${item.acceptance}`)
-  const mentions=planned.map(item=>[item.title,item.acceptance,item.command??'',...(item.files??[])].join(' ').toLowerCase()).join('\n')
-  for(const file of new Set(namedFiles(text)))if(!mentions.includes(file.toLowerCase()))findings.push({code:'missing-file',file,message:`原请求提到了 ${file}，计划没有对应文件或验证项`})
-  const requirements=requirementsFrom(text)
+  const mentions=planned.map(item=>[item.title,item.acceptance,item.command??'',...filesOf(item)].join(' ').toLowerCase()).join('\n')
+  for(const file of new Set(namedFiles(source)))if(!mentions.includes(file.toLowerCase()))findings.push({code:'missing-file',file,message:`原请求提到了 ${file}，计划没有对应文件或验证项`})
+  const requirements=requirementsFrom(source)
   const workItems=planned.filter(item=>!verification(item)&&!reporting(item))
-  const planCorpus=planned.map(item=>[item.title,item.acceptance,item.command??'',...(item.files??[])].join(' ').toLowerCase()).join('\n')
+  const planCorpus=planned.map(item=>[item.title,item.acceptance,item.command??'',...filesOf(item)].join(' ').toLowerCase()).join('\n')
   for(const requirement of requirements){
     const fileCovered=requirement.files.length?requirement.files.every(file=>planCorpus.includes(file.toLowerCase())):true
     const tokenCovered=requirement.tokens.every(token=>planCorpus.includes(token))
@@ -49,38 +71,41 @@ export function auditPlan(text,plan=[]) {
   }
   const semanticRequirements=requirements.filter(requirement=>requirement.tokens.length)
   if(semanticRequirements.length>1&&workItems.length<semanticRequirements.length)findings.push({code:'plan-too-coarse',requirements:semanticRequirements.map(x=>x.clause),suggestedItems:semanticRequirements.length,planItems:workItems.length,message:`原请求包含 ${semanticRequirements.length} 个需求片段，计划只有 ${workItems.length} 个工作项，建议按片段拆分后再验收`})
-  const asksTest=testIntent.test(text)
+  const asksTest=testIntent.test(source)
   const hasTest=planned.some(verification)
   if(asksTest&&!hasTest)findings.push({code:'missing-verification',message:'原请求要求验证，但计划没有验证步骤'})
-  const asksCoverage=coverageIntent.test(text)
+  const asksCoverage=coverageIntent.test(source)
   const hasCoverage=planned.some(item=>item.coverageRequired)
   if(asksCoverage&&!hasCoverage)findings.push({code:'missing-coverage',message:'原请求涉及覆盖率，但计划没有明确的逐文件覆盖率验收'})
   const seen=new Set(),byId=new Map(planned.map(item=>[item.id,item]))
   const ancestors=id=>{
-    const result=new Set(),stack=[...(byId.get(id)?.dependsOn??[])]
+    const result=new Set(),stack=[...depsOf(byId.get(id))]
     while(stack.length){
       const parent=stack.pop()
       if(result.has(parent)||!byId.has(parent))continue
-      result.add(parent);stack.push(...(byId.get(parent).dependsOn??[]))
+      result.add(parent);stack.push(...depsOf(byId.get(parent)))
     }
     return result
   }
   for(const item of planned){
-    const signature=`${(item.title??'').trim().toLowerCase()}|${(item.acceptance??'').trim().toLowerCase()}|${[...(item.files??[])].sort().join(',')}`
+    const files=filesOf(item)
+    const signature=`${String(item.title??'').trim().toLowerCase()}|${String(item.acceptance??'').trim().toLowerCase()}|${[...files].sort().join(',')}`
     if(seen.has(signature))findings.push({code:'duplicate-item',item:item.id,message:`第 ${item.id} 项与前序任务标题、验收和文件相同`})
     seen.add(signature)
-    if(!verification(item)&&!reporting(item)&&!(item.files??[]).length)findings.push({code:'missing-files',item:item.id,message:`第 ${item.id} 项既不是验证项也没有目标文件`})
+    if(!verification(item)&&!reporting(item)&&!files.length)findings.push({code:'missing-files',item:item.id,message:`第 ${item.id} 项既不是验证项也没有目标文件`})
     if(verification(item)&&!item.test)findings.push({code:'verification-without-test-flag',item:item.id,message:`第 ${item.id} 项是验证步骤但没有标记 test:true`})
     if(item.coverageRequired&&!verification(item))findings.push({code:'coverage-without-test',item:item.id,message:`第 ${item.id} 项要求覆盖率但不是验证项`})
     if(coverageIntent.test(`${item.title} ${item.acceptance}`)&&!item.coverageRequired)findings.push({code:'coverage-not-structured',item:item.id,message:`第 ${item.id} 项提到覆盖率但没有设置 coverageRequired`})
     if(verification(item)){
-      const files=new Set(item.files??[])
-      const related=planned.filter(other=>other.id<item.id&&!verification(other)&&!reporting(other)&&(!files.size||(other.files??[]).some(file=>files.has(file))))
+      const files=new Set(filesOf(item))
+      const related=planned.filter(other=>other.id<item.id&&!verification(other)&&!reporting(other)&&(!files.size||filesOf(other).some(file=>files.has(file))))
       const reachable=ancestors(item.id)
       if(related.some(other=>!reachable.has(other.id)))findings.push({code:'verification-missing-dependency',item:item.id,message:`第 ${item.id} 个验证项没有依赖对应开发项`})
     }
-    if(item.autoAccept&&(!item.test||!item.command||!item.coverageRequired||!Number.isFinite(Number(item.minimumCoverage))||
-      item.acceptance&&uiSemanticIntent.test(item.acceptance)))findings.push({code:'unsafe-auto-accept',item:item.id,message:`第 ${item.id} 项不能完全由测试命令和覆盖率自动验收`})
+    if(item.minimumCoverage!==undefined&&(!validCoverage(item.minimumCoverage)||item.coverageRequired!==true))
+      findings.push({code:'invalid-coverage-threshold',item:item.id,message:`第 ${item.id} 项的最低覆盖率必须是 0–100 的数字并启用覆盖率要求`})
+    if(item.autoAccept!==undefined&&item.autoAccept!==false&&autoAcceptanceProblem(item))
+      findings.push({code:'unsafe-auto-accept',item:item.id,message:`第 ${item.id} 项不能完全由测试命令和覆盖率自动验收`})
   }
   return findings.slice(0,16)
 }
