@@ -1,7 +1,33 @@
-import { memory } from '../../engine.js'
+import { encode, memory } from '../../engine.js'
 import { batch } from './batch.js'
 import { completeRead } from './completeRead.js'
 import { MAX_PROGRESSIVE_WORKERS, abortCursor, contentHash, finishCursor, CURSOR_TTL_MS } from './cursor-state.js'
+
+function encodeDelivered(agent, row, force = false) {
+  if (!agent || !row?.ok || row.clipped || row.redacted || typeof row.text !== 'string') return row
+  const delta = encode(agent, row.path, row.text, { force })
+  if (!delta) return row
+  const encoded = { path: row.path, ok: true, clipped: false, ...(row.nextLine !== undefined ? { nextLine: row.nextLine } : {}), ...delta }
+  return JSON.stringify(encoded).length < JSON.stringify(row).length ? encoded : row
+}
+
+export function prepareDelivered(agent, row, anchors, options) {
+  if (options?.offset !== undefined) return row
+  const hash = contentHash(row)
+  if (!hash) return row
+  const first = anchors.get(hash)
+  if (first) {
+    const ref = { path: row.path, ok: true, sameTextAs: first }
+    return JSON.stringify(ref).length < JSON.stringify(row).length ? ref : row
+  }
+  const encoded = encodeDelivered(agent, row, options?.limit !== undefined)
+  if (encoded !== row) {
+    if (encoded.reuse) anchors.set(hash, encoded.reuse)
+    return encoded
+  }
+  anchors.set(hash, row.path)
+  return row
+}
 
 export function launchCursorTasks(tools, cursor, paths, journal, binding) {
   let next = 0
@@ -37,15 +63,7 @@ export async function nextCursorResult(cursor, signal, wait = true) {
     return remaining > 0 ? { remaining, continuation: { tool: 'flow_read_next', arguments: { cursor: cursor.id }, remaining, expiresAt: cursor.createdAt + CURSOR_TTL_MS } } : { remaining: 0 }
   }
   if (cursor.ready.length) {
-    let row = cursor.ready.shift()
-    const hash = contentHash(row)
-    if (hash) {
-      const first = cursor.dedupAnchors.get(hash)
-      if (first) {
-        const ref = { path: row.path, ok: true, sameTextAs: first }
-        if (JSON.stringify(ref).length < JSON.stringify(row).length) row = ref
-      } else cursor.dedupAnchors.set(hash, row.path)
-    }
+    const row = prepareDelivered(cursor.agent, cursor.ready.shift(), cursor.dedupAnchors, cursor.args)
     cursor.delivered++
     cursor.deliveredPaths?.add(row.path)
     const result = { cursor: cursor.id, status: 'ready', results: [row], completed: cursor.completed, ...progress(),

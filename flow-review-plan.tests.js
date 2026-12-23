@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { readFileSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readFileSync, utimesSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
@@ -9,6 +9,7 @@ import { learn, persist, schedule } from './adaptive.js'
 import { startTurn, review } from './review.js'
 import { auditPlan } from './plan-audit.js'
 import { fixture, contextText, source } from './flow-test-helpers.js'
+import { emptyState, hydrate } from './checkpoint-store.js'
 
 test('项目学习跨独立进程恢复，只保存哈希和统计',async t=>{
  const {dir}=fixture(t),agent={session:{header:{cwd:'unique-test-cwd'}}}
@@ -147,6 +148,28 @@ test('结构化计划把定向测试证据关联到文件，前置验收解锁�
  assert.equal((await stats()).checklist[0].accepted,false)
  assert.deepEqual((await stats()).checklist[1].blockedBy,[1])
 })
+test('全量套件通过可验收结构化测试项，未覆盖文件、覆盖率和后续修改仍阻止验收',async t=>{
+ const {agent,h,step,tool,stats}=fixture(t);await step(1,'实现解析器并验证')
+ await h.flow_progress({action:'plan',items:[
+  {title:'实现解析器',acceptance:'parser.test.js 通过',dependsOn:[],files:['src/parser.js'],test:true},
+  {title:'接入应用',acceptance:'app.test.js 通过',dependsOn:[1],files:['src/app.js'],test:true},
+  {title:'覆盖率验证',acceptance:'parser.js 行覆盖率至少 80%',dependsOn:[],files:['src/parser.js'],test:true,coverageRequired:true,minimumCoverage:80}
+ ]},{agent})
+ await tool('edit',{file_path:'src/parser.js'})
+ await tool('work_verify',{scope:'full'},'3 passed, 0 failed')
+ const state=await stats()
+ assert.equal(state.task.scope,'suite')
+ assert.deepEqual(state.task.checked,['src/parser.js'])
+ await assert.rejects(h.flow_progress({action:'update',item:2,status:'accepted'},{agent}),/前置/)
+ await assert.rejects(h.flow_progress({action:'update',item:3,status:'accepted'},{agent}),/覆盖率/)
+ const first=JSON.parse(await h.flow_progress({action:'update',item:1,status:'accepted'},{agent}))
+ assert.equal(first.accepted,true)
+ assert.equal((await stats()).checklist[0].status,'已核对并有测试记录')
+ await assert.rejects(h.flow_progress({action:'update',item:2,status:'accepted'},{agent}),/验收证据/)
+ await tool('edit',{file_path:'src/parser.js'})
+ assert.equal((await stats()).checklist[0].accepted,false)
+ await assert.rejects(h.flow_progress({action:'update',item:1,status:'accepted'},{agent}),/验收证据/)
+})
 test('覆盖率要求必须有目标文件的逐文件报告才可验收',async t=>{
  const {agent,h,step,tool,stats}=fixture(t);await step(1,'修复 parser.js 并运行覆盖率测试')
  await h.flow_progress({action:'plan',items:[
@@ -180,6 +203,55 @@ test('结构化验证命令由结束前调度执行并关联覆盖率证据',asy
  assert.deepEqual(checked.evidence.map(x=>x.file),['parser.js'])
  const accepted=JSON.parse(await h.flow_progress({action:'update',item:1,status:'accepted',files:['parser.js']},{agent}))
  assert.equal(accepted.accepted,true)
+})
+test('计划验证命令带首尾空白时按统一命令匹配验收并允许确认',async t=>{
+ const {agent,j,step,tool,stats,h}=fixture(t),text='修复 a.js 并运行测试'
+ await step(1,text)
+ const planned=JSON.parse(await h.flow_progress({action:'plan',items:[
+  {title:'验证 a.js',acceptance:'a.js 测试通过',files:['a.js'],test:true,command:'  node --test  '}
+ ]},{agent}))
+ assert.equal(planned[0].command,'node --test')
+ const turn=startTurn(text,j.binding(agent),1);await tool('edit',{file_path:'a.js'})
+ const tools={async execute({calls:[c]}){return {results:[{callId:c.id,result:c.name==='glob'?{value:{paths:[]}}:{value:{exitCode:0},content:[{type:'text',text:'1 passed'}]}}]}}}
+ await review(tools,j,{agent,turn:1},turn)
+ const state=await stats()
+ assert.equal(state.task.check,'passed');assert.equal(state.task.scope,'configured');assert.equal(state.pending,0)
+ assert.deepEqual(state.task.evidence.map(x=>x.file),['a.js'])
+ const accepted=JSON.parse(await h.flow_progress({action:'update',item:1,status:'accepted'},{agent}))
+ assert.equal(accepted.accepted,true)
+ const restored=emptyState();hydrate(restored,{calls:1,task:{turn:1,brief:'修复 a.js',plan:[{title:'验证 a.js',acceptance:'a.js 测试通过',dependsOn:[],files:['a.js'],test:true,command:'  node --test  '}]}})
+ assert.equal(restored.task.plan[0].command,'node --test')
+})
+test('修改文件超过八个时早先的计划项仍可按待验证文件验收',async t=>{
+ const {agent,h,step,tool,stats}=fixture(t)
+ await step(1,'依次修改十个模块')
+ await h.flow_progress({action:'plan',items:Array.from({length:10},(_,i)=>({title:`修改 f${i}.js`,acceptance:`f${i}.js 修改完成`,files:[`f${i}.js`]}))},{agent})
+ for(let i=0;i<10;i++)await tool('edit',{file_path:`f${i}.js`})
+ let state=await stats()
+ assert.deepEqual(state.task.files,['f2.js','f3.js','f4.js','f5.js','f6.js','f7.js','f8.js','f9.js'])
+ await h.flow_progress({action:'update',item:1,status:'accepted'},{agent})
+ state=await stats()
+ assert.equal(state.checklist[0].accepted,true)
+ assert.equal(state.pending,9)
+ assert.ok(!state.task.outstanding.includes('f0.js')&&state.task.outstanding.includes('f1.js'))
+})
+test('计划与编辑使用不同路径写法时按规范化路径验收',async t=>{
+ const cases=process.platform==='win32'?[['./a.js','a.js'],['src\\a.js','src/a.js']]:[['./a.js','a.js']]
+ for(const [edited,expected] of cases){
+  const {agent,h,step,tool,stats}=fixture(t)
+  await step(1,`修改 ${expected} 并运行测试`)
+  const planned=JSON.parse(await h.flow_progress({action:'plan',items:[{title:`修改 ${expected}`,acceptance:`${expected} 完成`,files:[expected]}]},{agent}))
+  assert.deepEqual(planned[0].files,[expected])
+  await tool('edit',{file_path:edited})
+  const updated=JSON.parse(await h.flow_progress({action:'update',item:1,status:'accepted'},{agent}))
+  assert.equal(updated.accepted,true)
+  const state=await stats()
+  assert.equal(state.pending,0);assert.deepEqual(state.task.files,[expected])
+ }
+ const restored=emptyState()
+ hydrate(restored,{calls:1,task:{turn:1,brief:'修复 a.js',plan:[{title:'修改 a.js',acceptance:'a.js 完成',dependsOn:[],files:['./a.js']}],outstanding:['./a.js'],checked:['./a.js'],files:['./a.js']}})
+ assert.deepEqual(restored.task.plan[0].files,['a.js'])
+ assert.deepEqual(restored.task.files,['a.js']);assert.deepEqual(restored.task.outstanding,['a.js']);assert.deepEqual(restored.task.checked,['a.js'])
 })
 test('自动验收标志可按依赖连续执行验证并支持无新修改的测试请求',async t=>{
  const {agent,j,step,tool,stats,h}=fixture(t),planText='实现并验证两个模块'
@@ -251,7 +323,8 @@ test('恢复进度摘要保留验收要点但省略完整证据与覆盖率明�
 })
 
 test('测试命令没有打印覆盖率时读取计划指定的报告文件完成验收',async t=>{
- const {agent,j,step,tool,stats,h}=fixture(t),text='修复 parser.js 并运行覆盖率测试'
+ const {agent,j,step,tool,stats,h,dir}=fixture(t),text='修复 parser.js 并运行覆盖率测试'
+ agent.session.header.cwd=dir
  await step(1,text)
  await h.flow_progress({action:'plan',items:[{
   title:'覆盖率验证',acceptance:'parser.js 测试通过且行覆盖率至少 80%',files:['parser.js'],test:true,
@@ -261,6 +334,7 @@ test('测试命令没有打印覆盖率时读取计划指定的报告文件完�
  const reads=[]
  const tools={async execute({calls:[c]}){const args=JSON.parse(c.arguments)
   if(c.name==='read'){reads.push(args.file_path);return {results:[{callId:c.id,result:{content:[{type:'text',text:'<path>coverage/lcov.info</path>\n<type>file</type>\n<content>\n1: SF:parser.js\n2: LF:10\n3: LH:9\n4: end_of_record\n(End of file - total 4 lines)\n</content>'}]}}]}}
+  mkdirSync(join(dir,'coverage'),{recursive:true});writeFileSync(join(dir,'coverage','lcov.info'),'SF:parser.js\nLF:10\nLH:9\nend_of_record')
   return {results:[{callId:c.id,result:{value:{exitCode:0},content:[{type:'text',text:'1 passed'}]}}]}
  }}
  await review(tools,j,{agent,turn:1},turn)
@@ -268,6 +342,92 @@ test('测试命令没有打印覆盖率时读取计划指定的报告文件完�
  const checked=(await stats()).checklist[0]
  assert.equal(checked.coverage.status,'met');assert.equal(checked.accepted,true)
  assert.ok(memory(agent).coverageFiles.has('parser.js'))
+})
+
+test('本次命令没有重写报告文件时旧测试与覆盖率报告不能作为证据',async t=>{
+ const {agent,j,step,tool,stats,h,dir}=fixture(t),text='修复 parser.js 并运行覆盖率测试'
+ agent.session.header.cwd=dir
+ await step(1,text)
+ await h.flow_progress({action:'plan',items:[{
+  title:'覆盖率验证',acceptance:'parser.js 测试通过且行覆盖率至少 80%',files:['parser.js'],test:true,
+  command:'node --test parser.test.js',autoAccept:true,coverageRequired:true,minimumCoverage:80,
+  coverageReport:'coverage/lcov.info',testReport:'reports/junit.xml'
+ }]},{agent})
+ mkdirSync(join(dir,'reports'),{recursive:true});mkdirSync(join(dir,'coverage'),{recursive:true})
+ const junit='<testsuite tests="2" failures="0" errors="0" skipped="0"><testcase name="a"/></testsuite>',lcov='SF:parser.js\nLF:10\nLH:10\nend_of_record'
+ writeFileSync(join(dir,'reports','junit.xml'),junit);writeFileSync(join(dir,'coverage','lcov.info'),lcov)
+ const old=new Date(Date.now()-60000)
+ utimesSync(join(dir,'reports','junit.xml'),old,old);utimesSync(join(dir,'coverage','lcov.info'),old,old)
+ const turn=startTurn(text,j.binding(agent),1);await tool('edit',{file_path:'parser.js'})
+ const reads=[]
+ const mock=rewrite=>({async execute({calls:[c]}){
+  const args=JSON.parse(c.arguments)
+  if(c.name==='read'){reads.push(args.file_path);return {results:[{callId:c.id,result:{content:[{type:'text',text:args.file_path.endsWith('.xml')?junit:lcov}]}}]}}
+  if(rewrite){writeFileSync(join(dir,'reports','junit.xml'),junit);writeFileSync(join(dir,'coverage','lcov.info'),lcov)}
+  return {results:[{callId:c.id,result:{value:{exitCode:0},content:[{type:'text',text:'custom runner summary'}]}}]}
+ }})
+ await review(mock(false),j,{agent,turn:1},turn)
+ let state=await stats()
+ assert.equal(state.task.check,'unknown')
+ assert.deepEqual(state.checklist[0].coverage.status,'not-measured')
+ assert.equal(state.checklist[0].accepted,false)
+ assert.deepEqual(reads,[])
+ const turn2=startTurn(text,j.binding(agent),2)
+ await review(mock(true),j,{agent,turn:2},turn2)
+ state=await stats()
+ assert.equal(state.task.check,'passed')
+ assert.ok(state.task.evidence.some(row=>row.file==='parser.js'))
+ assert.equal(state.checklist[0].coverage.status,'met')
+ assert.equal(state.checklist[0].accepted,true)
+})
+test('未指定覆盖率报告时只采纳遍历完整且位于工作区内的新覆盖率文件',async t=>{
+ const {agent,j,step,tool,stats,h,dir}=fixture(t),text='修复 a.js 并运行覆盖率测试'
+ agent.session.header.cwd=dir
+ await step(1,text)
+ await h.flow_progress({action:'plan',items:[{
+  title:'覆盖率验证',acceptance:'a.js 测试通过且行覆盖率至少 80%',files:['a.js'],test:true,
+  command:'node --test',autoAccept:true,coverageRequired:true,minimumCoverage:80
+ }]},{agent})
+ const lcov='SF:a.js\nLF:10\nLH:10\nend_of_record'
+ const calls=[]
+ const mock=glob=>({async execute({calls:[c]}){
+  const args=JSON.parse(c.arguments);calls.push([c.name,args])
+  if(c.name==='glob')return {results:[{callId:c.id,result:{value:Array.isArray(glob)?{paths:glob}:glob}}]}
+  if(c.name==='read')return {results:[{callId:c.id,result:{content:[{type:'text',text:'<content>\n1: SF:a.js\n2: LF:10\n3: LH:10\n4: end_of_record\n(End of file - total 4 lines)\n</content>'}]}}]}
+  mkdirSync(join(dir,'coverage'),{recursive:true});writeFileSync(join(dir,'coverage','lcov.info'),lcov)
+  return {results:[{callId:c.id,result:{value:{exitCode:0},content:[{type:'text',text:'1 passed'}]}}]}
+ }})
+ await tool('edit',{file_path:'a.js'})
+ for(const [index,glob] of [
+  {incomplete:true,paths:['coverage/lcov.info']},
+  ['/abs/coverage.xml','../coverage.xml','node_modules/x/coverage.xml'],
+ ].entries()){
+  const turn=startTurn(text,j.binding(agent),index+1)
+  await review(mock(glob),j,{agent,turn:index+1},turn)
+  assert.equal(calls.filter(([name])=>name==='read').length,0)
+  assert.equal((await stats()).checklist[0].accepted,false)
+ }
+ const turn=startTurn(text,j.binding(agent),3)
+ await review(mock(['/abs/coverage.xml','../coverage.xml','node_modules/x/coverage.xml','coverage/lcov.info']),j,{agent,turn:3},turn)
+ assert.deepEqual(calls.filter(([name])=>name==='read').map(([,args])=>args.file_path),['coverage/lcov.info'])
+ const state=await stats()
+ assert.equal(state.checklist[0].coverage.status,'met')
+ assert.equal(state.checklist[0].accepted,true)
+})
+for(const c of [
+ {file:'src/user.rb',test:'spec/user_spec.rb',command:'bundle exec rspec spec/user_spec.rb',output:'1 example, 0 failures'},
+ {file:'src/User.php',test:'tests/UserTest.php',command:'vendor/bin/phpunit tests/UserTest.php',output:'OK (3 tests, 5 assertions)'},
+])test(`回合结束为 ${c.file} 匹配并运行定向测试`,async t=>{
+ const {agent,step,tool,j,stats}=fixture(t),text=`修改 ${c.file} 并运行测试`,calls=[];agent.steer=()=>{}
+ await step(1,text);const turn=startTurn(text,j.binding(agent),1);await tool('edit',{file_path:c.file})
+ const tools={async execute({calls:[call]}){calls.push(call);return {results:[{callId:call.id,result:call.name==='glob'?
+   {value:{paths:[c.test,'lib/unrelated_spec.rb']}}:{value:{exitCode:0},content:[{type:'text',text:c.output}]}}]}}}
+ await review(tools,j,{agent,turn:1},turn)
+ assert.equal(calls.length,2)
+ assert.equal(JSON.parse(calls[1].arguments).command,c.command)
+ const state=await stats()
+ assert.equal(state.pending,0)
+ assert.ok(state.task.evidence.some(row=>row.file===c.file&&row.test===c.test))
 })
 test('未满足前置依赖的计划项不会由自动测试调度绕过',async t=>{
  const {agent,j,step,tool,stats,h}=fixture(t),text='修改 b.js 并运行测试'
@@ -414,6 +574,38 @@ test('外部覆盖率报告补齐的验证证据也受文件哈希保护',async 
  assert.equal((await stats()).checklist[0].accepted,true)
  writeFileSync(join(dir,'a.js'),'export const a=2')
  assert.equal((await stats()).checklist[0].accepted,false)
+})
+
+test('覆盖率分两份外部报告到齐时累计判定配置项并保护全部证据文件',async t=>{
+ const {agent,dir,j,step,tool,stats}=fixture(t)
+ agent.session.header.cwd=dir
+ writeFileSync(join(dir,'a.js'),'export const a=1')
+ writeFileSync(join(dir,'b.js'),'export const b=1')
+ await step(1,'测试 a.js 和 b.js')
+ await j.plan(agent,[{title:'验证',acceptance:'覆盖率达标',files:['a.js','b.js'],test:true,command:'npm test',coverageRequired:true,minimumCoverage:80}])
+ await tool('edit',{file_path:'a.js'})
+ await tool('edit',{file_path:'b.js'})
+ await tool('bash',{command:'npm test'},'1 passed')
+ await j.coverage(agent,'SF:a.js\nLF:10\nLH:9\nend_of_record')
+ assert.deepEqual((await stats()).task.outstanding,['a.js','b.js'])
+ await assert.rejects(j.item(agent,1,'accepted'),/覆盖率/)
+ await j.coverage(agent,'SF:b.js\nLF:10\nLH:8\nend_of_record')
+ const state=await stats()
+ assert.deepEqual(state.task.outstanding,[])
+ assert.deepEqual(state.task.checked,['a.js','b.js'])
+ assert.deepEqual(state.task.evidence.map(x=>x.file).sort(),['a.js','b.js'])
+ assert.deepEqual(state.task.hashes.map(x=>x.file).sort(),['a.js','b.js'])
+ await j.item(agent,1,'accepted')
+ assert.equal((await stats()).checklist[0].accepted,true)
+})
+
+test('恢复检查点时报告路径与计划入口一致做 posix 归一化',()=>{
+ const state=emptyState()
+ hydrate(state,{calls:1,task:{turn:1,brief:'验证',plan:[
+  {title:'验证',acceptance:'通过',dependsOn:[],files:['a.js'],test:true,command:'npm test',testReport:'reports\\jest//result.xml',coverageReport:'./coverage\\lcov.info',coverageRequired:true,minimumCoverage:80}
+ ]}})
+ assert.equal(state.task.plan[0].testReport,'reports/jest/result.xml')
+ assert.equal(state.task.plan[0].coverageReport,'coverage/lcov.info')
 })
 
 test('定向命令名称匹配不能提前清除覆盖率不足的待验证文件',async t=>{

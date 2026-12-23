@@ -2,7 +2,29 @@
 // output when they are present; unrecognized output stays unknown instead of
 // being guessed as passed.
 
-const ansi = value => String(value ?? '').replace(/\x1b\[[\d;]*m/g, '')
+const ansiEscape = /\x1b\[[\d;]*m/g
+const ansi = value => String(value ?? '').replace(ansiEscape, '')
+const whitespaceChar = /\s/
+const junitCasesPattern = /<testcase\b[^>]*\/>|<testcase\b[^>]*>[\s\S]*?<\/testcase\s*>/gi
+const junitSuitesTag = /<testsuite\b[^>]*>/gi
+const junitSuitesCheck = /<testsuites?\b/i
+const junitSuiteCheck = /<testsuite\b/i
+const junitCaseFailure = /<(?:failure|error)\b/i
+const junitCaseSkipped = /<skipped\b/i
+const junitAttrs = {
+  tests: /\btests=["']([^"']*)["']/i,
+  failures: /\bfailures=["']([^"']*)["']/i,
+  errors: /\berrors=["']([^"']*)["']/i,
+  skipped: /\bskipped=["']([^"']*)["']/i,
+}
+const lineBreak = /\r?\n/
+const tapBailOut = /^\s*Bail out!/i
+const tapPlanLine = /^\s*(?:(?:ok|not ok)\b|1\.\.\d+(?:\s*#.*)?\s*$)/
+const tapPlan = /^1\.\.(\d+)(?:\s*#.*)?$/
+const tapResult = /^(ok|not ok)\b\s*(\d+)?(.*)$/i
+const tapSkip = /(?:^|\s)#\s*(?:SKIP|TODO)\b/i
+const firstNonSpace = /\S/
+const goTerminalActions = new Set(['pass', 'fail', 'skip'])
 
 const count = value => {
   if (value === undefined || value === null || value === '') return null
@@ -62,7 +84,7 @@ function jsonObjects(text) {
     if (found.length >= 8 || attempts >= 256) break
     if (start < coveredUntil) continue
     let next = start + 1
-    while (next < end && /\s/.test(text[next])) next++
+    while (next < end && whitespaceChar.test(text[next])) next++
     if (text[next] !== '"' && text[next] !== '}') continue
     const length = end - start
     if (length > 2_000_000 || attemptBytes + length > 8_000_000) continue
@@ -108,23 +130,19 @@ function fromJson(text) {
 }
 
 function junitCases(text) {
-  return [...text.matchAll(/<testcase\b[^>]*\/>|<testcase\b[^>]*>[\s\S]*?<\/testcase\s*>/gi)].map(match => match[0])
+  return [...text.matchAll(junitCasesPattern)].map(match => match[0])
 }
 
 function fromJunit(text) {
-  if (!/<testsuites?\b/i.test(text) || !/<testsuite\b/i.test(text)) return null
-  const suiteTags = [...text.matchAll(/<testsuite\b[^>]*>/gi)].map(match => match[0])
+  if (!junitSuiteCheck.test(text) || !junitSuitesCheck.test(text)) return null
+  const suiteTags = [...text.matchAll(junitSuitesTag)].map(match => match[0])
   if (!suiteTags.length) return null
-  const attr = (tag, name) => {
-    const match = new RegExp(`\\b${name}=["']([^"']*)["']`, 'i').exec(tag)
-    return match ? match[1] : null
-  }
   let tests = 0, failed = 0, skipped = 0, errors = 0
   for (const tag of suiteTags) {
-    const t = count(attr(tag, 'tests'))
-    const f = count(attr(tag, 'failures'))
-    const e = count(attr(tag, 'errors'))
-    const s = count(attr(tag, 'skipped'))
+    const t = count(junitAttrs.tests.exec(tag)?.[1])
+    const f = count(junitAttrs.failures.exec(tag)?.[1])
+    const e = count(junitAttrs.errors.exec(tag)?.[1])
+    const s = count(junitAttrs.skipped.exec(tag)?.[1])
     tests += t ?? 0
     failed += f ?? 0
     errors += e ?? 0
@@ -134,8 +152,8 @@ function fromJunit(text) {
   const cases = junitCases(text)
   let caseFailures = 0, caseSkipped = 0
   for (const item of cases) {
-    if (/<(?:failure|error)\b/i.test(item)) caseFailures++
-    else if (/<skipped\b/i.test(item)) caseSkipped++
+    if (junitCaseFailure.test(item)) caseFailures++
+    else if (junitCaseSkipped.test(item)) caseSkipped++
   }
   tests = Math.max(tests, cases.length)
   failed = Math.max(failed + errors, caseFailures)
@@ -148,25 +166,25 @@ function fromJunit(text) {
 }
 
 function fromTap(text) {
-  const lines = text.split(/\r?\n/)
+  const lines = text.split(lineBreak)
   // An indented subtest has its own plan; its parent's result counts once.
   let indent = Infinity
   for (const line of lines) {
-    if (/^\s*Bail out!/i.test(line)) return {framework: 'tap', status: 'failed', totals: {tests: 0, passed: 0, failed: 1, skipped: 0}}
-    if (/^\s*(?:(?:ok|not ok)\b|1\.\.\d+(?:\s*#.*)?\s*$)/.test(line)) indent = Math.min(indent, line.search(/\S/))
+    if (tapBailOut.test(line)) return {framework: 'tap', status: 'failed', totals: {tests: 0, passed: 0, failed: 1, skipped: 0}}
+    if (tapPlanLine.test(line)) indent = Math.min(indent, line.search(firstNonSpace))
   }
   if (indent === Infinity) return null
   let tests = 0, failed = 0, skipped = 0, plan = null
   for (const line of lines) {
-    if (line.search(/\S/) !== indent) continue
+    if (line.search(firstNonSpace) !== indent) continue
     const raw = line.trim()
-    const p = /^1\.\.(\d+)(?:\s*#.*)?$/.exec(raw)
+    const p = tapPlan.exec(raw)
     if (p) { plan = Number(p[1]); continue }
-    const m = /^(ok|not ok)\b\s*(\d+)?(.*)$/i.exec(raw)
+    const m = tapResult.exec(raw)
     if (!m) continue
     tests++
     const rest = m[3] ?? ''
-    if (/(?:^|\s)#\s*(?:SKIP|TODO)\b/i.test(rest)) skipped++
+    if (tapSkip.test(rest)) skipped++
     else if (m[1].toLowerCase() === 'not ok') failed++
   }
   if (tests === 0 && plan === null) return null
@@ -179,7 +197,7 @@ function fromTap(text) {
 function fromGoJson(text) {
   let tests = 0, passed = 0, failed = 0, skipped = 0, seen = false, packageFailed = false
   const ids = new Set()
-  for (const line of text.split(/\r?\n/)) {
+  for (const line of text.split(lineBreak)) {
     const raw = line.trim()
     if (!raw.startsWith('{')) continue
     let event
@@ -191,7 +209,7 @@ function fromGoJson(text) {
       continue
     }
     const key = `${event.Package ?? ''}\u0000${event.Test}`
-    if (ids.has(key) && !['pass', 'fail', 'skip'].includes(event.Action)) continue
+    if (ids.has(key) && !goTerminalActions.has(event.Action)) continue
     if (ids.has(key)) continue
     if (event.Action === 'pass') { ids.add(key); tests++; passed++ }
     else if (event.Action === 'fail') { ids.add(key); tests++; failed++ }
@@ -204,7 +222,7 @@ function fromGoJson(text) {
   }
   const result = verdict({tests, passed, failed, skipped})
   if (packageFailed && result.status !== 'failed') {
-    return {...result, status: 'failed', totals: {...result.totals, failed: Math.max(1, result.totals.failed)}}
+    return {framework: 'go-test-json', ...result, status: 'failed', totals: {...result.totals, failed: Math.max(1, result.totals.failed)}}
   }
   return {framework: 'go-test-json', ...result}
 }
@@ -213,7 +231,7 @@ export function parseTestEvidence(text) {
   const source = ansi(text)
   if (!source.trim()) return null
   // XML is cheap to detect and avoids scanning long prose as JSON.
-  if (/<testsuite\b/i.test(source)) {
+  if (junitSuiteCheck.test(source)) {
     const xml = fromJunit(source)
     if (xml) return xml
   }

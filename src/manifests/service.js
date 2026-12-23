@@ -7,6 +7,19 @@ import { parseWebpackStats } from './webpack.js'
 import { parseNextPagesManifest, parseNextAppPathsManifest, parseNextRoutesManifest } from './next.js'
 
 const cache = new Map()
+const routeBoundaryCache = new Map()
+const regexEscape = /[.*+?^${}()|[\]\\]/g
+
+function routeBoundary(route) {
+  let boundary = routeBoundaryCache.get(route)
+  if (!boundary) {
+    const escaped = route.replace(regexEscape, '\\$&')
+    boundary = new RegExp(`(?:^|[\\s\`"'(（:：,，])${escaped}(?=$|[\\s\`"')）:：,，。！？?!])`, 'u')
+    if (routeBoundaryCache.size >= 256) routeBoundaryCache.delete(routeBoundaryCache.keys().next().value)
+    routeBoundaryCache.set(route, boundary)
+  }
+  return boundary
+}
 
 export function clearBuildManifestCache() {
   cache.clear()
@@ -83,9 +96,7 @@ export function matchBuildRoutes(routes, text) {
   const hits = []
   for (const [route, patterns] of routes) {
     if (typeof route !== 'string' || route.length < 2) continue
-    const escaped = route.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-    const boundary = new RegExp(`(?:^|[\\s\`"'(（:：,，])${escaped}(?=$|[\\s\`"')）:：,，。！？?!])`, 'u')
-    if (!boundary.test(text)) continue
+    if (!routeBoundary(route).test(text)) continue
     for (const pattern of patterns) {
       if (!hits.includes(pattern)) hits.push(pattern)
       if (hits.length >= 16) return hits

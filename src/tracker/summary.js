@@ -4,8 +4,8 @@ import { checklist } from './checklist.js'
 
 export function summary(agent, s) {
   const { m, task: t } = s
-  if (mode(s) === 'light' && !checklist(agent, s).length) return '[dsh-flow] 历史目标（仅供参考）' + JSON.stringify(goal(agent, s))
   const items = checklist(agent, s)
+  if (mode(s) === 'light' && !items.length) return '[dsh-flow] 历史目标（仅供参考）' + JSON.stringify(goal(agent, s))
   const open = items.filter(x => x.ready).map(x => x.id)
   const next = t.lastError ? '检查失败原因，调整后复测' : m.pending ? '核对修改并运行相关测试' : open.length ? '核对验收项 ' + open.join('、') : '对照原任务核对剩余事项'
   const unresolved = items.filter(x => !x.accepted)

@@ -5,10 +5,22 @@ import { hash } from './hash.js'
 
 // Across tasks only retain hashed transition counts to rank already declared imports.
 const projects = new Map()
+const projectKeys = new WeakMap()
 export function projectCounts(agent) {
   const cwd = agent?.session?.header?.cwd
   if (typeof cwd !== 'string' || !cwd) return
-  const key = hash(cwd)
+  const cacheable = agent && (typeof agent === 'object' || typeof agent === 'function')
+  let key
+  if (cacheable) {
+    let cached = projectKeys.get(agent)
+    if (!cached || cached.cwd !== cwd) {
+      cached = { cwd, key: hash(cwd) }
+      projectKeys.set(agent, cached)
+    }
+    key = cached.key
+  } else {
+    key = hash(cwd)
+  }
   if (!projects.has(key)) projects.set(key, new Map())
   if (projects.size > 24) projects.delete(projects.keys().next().value)
   return projects.get(key)
@@ -87,6 +99,14 @@ export function predict(agent, paths, input) {
   const candidates = new Set(s.suggestions.get(p))
   for (const file of counts.keys()) candidates.add(file)
   const learned = projectCounts(agent)
-  const score = x => (counts.get(x) || 0) * 3 + (learned?.get(hash(JSON.stringify([p, x]))) || 0)
+  const scores = new Map()
+  const score = x => {
+    let value = scores.get(x)
+    if (value === undefined) {
+      value = (counts.get(x) || 0) * 3 + (learned?.get(hash(JSON.stringify([p, x]))) || 0)
+      scores.set(x, value)
+    }
+    return value
+  }
   return [...candidates].filter(x => x !== p).sort((a, b) => score(b) - score(a)).slice(0, s.misses >= 2 || s.cost > 600 ? 1 : 3)
 }

@@ -18,6 +18,8 @@ const pythonHookDir = join(hookDir, 'python')
 const rubyHookDir = join(hookDir, 'ruby')
 const phpHookFile = join(hookDir, 'php', 'runtime-trace-php.php')
 const shellTools = new Set(['bash', 'pwsh', 'powershell', 'sh', 'zsh', 'cmd', 'shell'])
+const optionSplit = /\s+/
+const lineBreak = /\r?\n/
 
 export function configureRuntimeTrace(pluginDataDir) {
   traceBase = typeof pluginDataDir === 'string' && pluginDataDir ? join(pluginDataDir, 'runtime-traces') : defaultTraceBase
@@ -47,7 +49,7 @@ function prependPathValue(key, entry) {
 
 function appendOption(key, option) {
   const current = process.env[key] ?? ''
-  if (current.split(/\s+/).includes(option)) return
+  if (current.split(optionSplit).includes(option)) return
   process.env[key] = current ? `${current} ${option}` : option
 }
 
@@ -153,7 +155,7 @@ export async function loadRuntimeTrace(baseDir, cwd) {
   for (const { name: file } of entries.filter(entry => entry.mtimeMs >= cutoff).sort((a, b) => b.mtimeMs - a.mtimeMs || b.name.localeCompare(a.name)).slice(0, 64)) {
     let raw
     try { raw = await readFile(join(dir, file), 'utf8') } catch { continue }
-    for (const line of raw.split(/\r?\n/).slice(0, 20000)) {
+    for (const line of raw.split(lineBreak).slice(0, 20000)) {
       if (!line) continue
       try {
         const record = JSON.parse(line)

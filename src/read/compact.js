@@ -1,5 +1,7 @@
 import { createHash } from 'node:crypto'
 
+const eofFooter = /\(End of file - total \d+ lines\)\s*$/
+
 export function compact(results) {
   const seen = new Map(), redirects = new Map()
   // Keep literals used by range deltas, whose base path and step must agree.
@@ -8,7 +10,7 @@ export function compact(results) {
     const redirected = redirects.get(row.sameTextAs)
     if (redirected !== undefined) return { ...row, sameTextAs: redirected }
     if (!row.ok || typeof row.text !== 'string' || row.clipped || row.redacted || row.fromLine > 1 ||
-        !/\(End of file - total \d+ lines\)\s*$/.test(row.text)) return row
+        !eofFooter.test(row.text)) return row
     const hash = createHash('sha256').update(row.text).digest('hex')
     const first = seen.get(hash)
     if (first === undefined) {

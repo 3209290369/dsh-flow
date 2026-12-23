@@ -13,6 +13,7 @@ import { captureFileHashes, sessionId } from './files.js'
 import { goal, mode } from './matching.js'
 import { checklist } from './checklist.js'
 import { summary } from './summary.js'
+import { canonical } from '../engine/paths.js'
 
 export function createActions({ dir, sessions, withState, flushOnly }) {
   return {
@@ -51,6 +52,7 @@ export function createActions({ dir, sessions, withState, flushOnly }) {
       await rm(path + '.bak', { force: true })
       await rm(path, { force: true })
       Object.assign(s, emptyState(), { history, loaded: true, dirty: history.length > 0 })
+      s.sharedSignature = null
     }, true),
     item: (agent, id, status, files = []) => withState(agent, s => {
       const entry = checklist(agent, s).find(x => x.id === id)
@@ -58,14 +60,17 @@ export function createActions({ dir, sessions, withState, flushOnly }) {
       if (entry.source !== 'plan' && status === 'accepted') throw Error('缺少结构化计划，推断清单不能直接验收，请先用 flow_progress plan 建立结构化验收项')
       if (entry.blockedBy.length && status !== 'blocked') throw Error('当前子任务仍有未验收的前置项')
       const plannedFiles = new Set((s.task.plan ?? []).flatMap(item => item.files ?? []))
-      if (!Array.isArray(files) || files.length > 8 || !files.every(f => safeFile(f) && (s.task.files.includes(f) || s.task.checked?.includes(f) || plannedFiles.has(f)))) throw Error('仅可关联本任务的文件')
-      const links = [...new Set([...entry.files, ...files])]
+      const wanted = Array.isArray(files) ? files.map(f => typeof f === 'string' ? canonical(f) : f) : files
+      if (!Array.isArray(wanted) || wanted.length > 8 || !wanted.every(f => safeFile(f) && (s.task.files.includes(f) || s.task.checked?.includes(f) || plannedFiles.has(f)))) throw Error('仅可关联本任务的文件')
+      const links = [...new Set([...entry.files, ...wanted])]
       if (links.length > 8) throw Error('每项最多关联八个文件')
       if (status === 'blocked' && entry.blockedBy.length === 0) throw Error('没有未验收的前置项，不能标记为依赖阻塞')
+      const checkedLinks = links.length > 0 && links.every(f => s.task.checked?.includes(f) && !s.task.outstanding.includes(f))
       const verified = entry.test
-        ? s.task.check === 'passed' && links.length > 0 && links.every(f => (s.task.evidence ?? []).some(e => e.file === f) && s.task.checked?.includes(f) && !s.task.outstanding.includes(f)) && ['suite', 'partial', 'configured'].includes(s.task.scope)
+        ? s.task.check === 'passed' && ['suite', 'partial', 'configured'].includes(s.task.scope) && checkedLinks &&
+          (s.task.scope === 'suite' || links.every(f => (s.task.evidence ?? []).some(e => e.file === f)))
         : links.length > 0 && namedFiles(entry.label).every(f => links.includes(f)) &&
-          links.every(f => (s.task.files ?? []).includes(f) || s.task.checked?.includes(f))
+          links.every(f => (s.task.files ?? []).includes(f) || s.task.checked?.includes(f) || s.task.outstanding.includes(f))
       if (status === 'accepted' && (!verified || entry.coverage.status === 'below-threshold' || entry.coverage.status === 'not-measured')) throw Error(entry.coverage.status === 'below-threshold' || entry.coverage.status === 'not-measured' ? '缺少可匹配的通过记录或覆盖率证据，保留待验收状态' : '缺少可匹配的验收证据，保留待验收状态')
       if (status === 'accepted' && !entry.test) {
         const cleared = links.filter(f => s.task.outstanding.includes(f))
@@ -85,23 +90,24 @@ export function createActions({ dir, sessions, withState, flushOnly }) {
         if (typeof item?.title !== 'string' || !item.title.trim() || item.title.length > 140 || typeof item.acceptance !== 'string' || !item.acceptance.trim() || item.acceptance.length > 300 || !Array.isArray(item.dependsOn ?? []) || !Array.isArray(item.files ?? [])) throw Error('每个子任务必须有明确的验收条件。')
         const dependsOn = [...new Set(item.dependsOn ?? [])]
         if (dependsOn.some(id => !Number.isSafeInteger(id) || id < 1 || id > index + 1) || dependsOn.includes(index + 1)) throw Error('依赖只能指向更早的子任务。')
-        const files = [...new Set(item.files ?? [])]
+        const files = [...new Set((item.files ?? []).map(f => typeof f === 'string' ? canonical(f) : f))]
         if (files.length > 8 || files.some(f => !safeFile(f))) throw Error('每个子任务最多关联八个安全文件路径。')
         for (const flag of ['test', 'coverageRequired', 'autoAccept']) {
           if (item[flag] !== undefined && typeof item[flag] !== 'boolean') throw Error(`${flag} 必须是布尔值。`)
         }
         const coverageRequired = item.coverageRequired === true
         if (coverageRequired && !item.test) throw Error('覆盖率要求必须关联测试子任务。')
-        if (item.command !== undefined && (!item.test || !validTestCommand(item.command))) throw Error('验证命令必须是受支持的测试运行器且不能包含 shell 控制符。')
+        const command = typeof item.command === 'string' ? item.command.trim() : item.command
+        if (command !== undefined && (!item.test || !validTestCommand(command))) throw Error('验证命令必须是受支持的测试运行器且不能包含 shell 控制符。')
         if (item.testReport !== undefined && (!item.test || !safeReport(item.testReport))) throw Error('测试结果报告必须是测试子任务关联的工作区内相对路径。')
-        const problem = item.autoAccept && autoAcceptanceProblem(item)
+        const problem = item.autoAccept && autoAcceptanceProblem({ ...item, command, files })
         if (problem) throw Error(problem)
         if (item.coverageReport !== undefined && !safeReport(item.coverageReport)) throw Error('覆盖率报告必须是工作区内的相对路径。')
         const minimumCoverage = item.minimumCoverage
         if (minimumCoverage !== undefined && (!coverageRequired || !validCoverage(minimumCoverage))) throw Error('覆盖率要求必须是 0–100 的数字并启用 coverageRequired。')
         const coverageReport = typeof item.coverageReport === 'string' ? posix.normalize(item.coverageReport.replaceAll('\\', '/')) : undefined
         const testReport = typeof item.testReport === 'string' ? posix.normalize(item.testReport.replaceAll('\\', '/')) : undefined
-        return { key: digest([index + 1, item.title.trim()].join('|')), title: item.title.trim(), acceptance: item.acceptance.trim(), dependsOn, files, test: !!item.test, command: item.command, testReport, autoAccept: !!item.autoAccept, coverageReport, coverageRequired, minimumCoverage }
+        return { key: digest([index + 1, item.title.trim()].join('|')), title: item.title.trim(), acceptance: item.acceptance.trim(), dependsOn, files, test: !!item.test, command, testReport, autoAccept: !!item.autoAccept, coverageReport, coverageRequired, minimumCoverage }
       })
       s.task.plan = plan; s.task.items = []; s.dirty = true; s.context = true
       return JSON.stringify(checklist(agent, s))
@@ -122,9 +128,8 @@ export function createActions({ dir, sessions, withState, flushOnly }) {
       if (!rows.length) return rows
       t.coverage = [...(t.coverage ?? []).filter(row => !rows.some(next => next.file === row.file)), ...rows].slice(-128)
       if (t.check === 'passed' && t.lastTestCommand) {
-        const files = rows.map(row => row.file)
-        markConfiguredCheck(t, s.m, { arguments: { command: t.lastTestCommand } }, { content: [] }, files)
-        await captureFileHashes(agent, t, files.filter(file => t.checked?.includes(file)))
+        markConfiguredCheck(t, s.m, { arguments: { command: t.lastTestCommand } }, { content: [] }, (t.coverage ?? []).map(row => row.file))
+        await captureFileHashes(agent, t)
       }
       observeCoverage(agent, rows.map(row => row.file))
       s.dirty = true

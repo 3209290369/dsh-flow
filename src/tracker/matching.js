@@ -4,13 +4,26 @@ export const continues = continueInput
 const returnTask = returnTaskInput
 const startsTask = startsTaskInput
 
+const mentionPatterns = new Map()
 export function mentions(input, file) {
-  const escaped = RegExp.escape(file)
-  return new RegExp('(?:^|[^a-zA-Z0-9_./\\\\-])' + escaped + '(?![a-zA-Z0-9_./\\\\-])', 'u').test(input)
+  const key = String(file)
+  let pattern = mentionPatterns.get(key)
+  if (!pattern) {
+    pattern = new RegExp('(?:^|[^a-zA-Z0-9_./\\\\-])' + RegExp.escape(key) + '(?![a-zA-Z0-9_./\\\\-])', 'u')
+    mentionPatterns.set(key, pattern)
+    if (mentionPatterns.size > 512) mentionPatterns.delete(mentionPatterns.keys().next().value)
+  }
+  return pattern.test(input)
 }
 
 const returnPrefix = /^(?:请问[，,\s]*)?(?:请|帮我|麻烦)?(?:回到|切回|返回|恢复|resume\b|vuelve\b|volver\b|regresa\b|regresar\b|reviens\b|revenir\b|retourne\b|retourner\b|zurück\b|gehe zurück\b|volte\b|voltar\b|вернись|вернуться|возвращайся|戻って|돌아가)/iu
 const continuePrefix = /^(?:请问[，,\s]*)?(?:请|帮我|麻烦)?(?:继续|continue\b)/iu
+const turnPattern = /第\s*(\d+)\s*轮/
+const focusSplit = /[：:。！？!?；;\n]/
+const leadingPolite = /^请问[，, ]*/
+const newProjectIntent = /^(?:现在|接着|然后|再|顺便)?(?:请|帮我)?(?:修复|处理|检查|分析|优化|修改|corrige|arregla|réparer|behebe|corrigir|исправ|修正して|수정해)(?:一下)?(?:另|其他|其它|新项目|nuevo proyecto|otro módulo|nouveau projet|autre module|neues projekt|anderes modul|novo projeto|outro módulo|новый проект|другой модуль|新しいプロジェクト|別のモジュール|새 프로젝트|다른 모듈)/iu
+const createTaskIntent = /^(?:现在|接着|然后|再|顺便)?(?:请|帮我)?(?:创建|写一|生成|设计|编写|新建|制作|crear|créer|erstelle|erstellen|criar|создай|作成|만들)/iu
+const questionEnd = /[?？]$/
 const matchStop = new Set(['回到', '切回', '返回', '继续', '恢复', '之前', '刚才', '前面', '那个', '这个', '一个', '任务', '工作', '话题', '上一', '上个', '前一个', '请用', '帮我', '麻烦', '然后', '最后', '一下', '进度', '结果', '读取', '保存', '验证', '处理', '问题',
   'back', 'to', 'the', 'task', 'previous', 'last', 'earlier', 'resume', 'return', 'continue', 'please', 'go', 'with', 'and', 'from'])
 
@@ -30,8 +43,7 @@ function matchTokens(text) {
   return tokens
 }
 
-function taskMatchScore(input, entry) {
-  const tokens = matchTokens(input)
+function taskMatchScore(tokens, entry) {
   if (!tokens.size) return 0
   const hay = [entry.brief, ...(entry.constraints ?? []),
     ...(entry.plan ?? []).flatMap(item => [item.title, item.acceptance, ...(item.files ?? [])]),
@@ -45,30 +57,31 @@ export function targetIndex(input, s) {
   if (returnTask.test(input)) return s.history.length - 1
   const isReturn = returnPrefix.test(input), isContinue = continuePrefix.test(input)
   if (!isReturn && !isContinue) return -1
-  const turn = /第\s*(\d+)\s*轮/.exec(input)
+  const turn = turnPattern.exec(input)
   if (turn) return s.history.findLastIndex(x => x.task.turn === Number(turn[1]))
   if (s.task.files.some(f => mentions(input, f))) return -1
   const candidates = s.history.filter(x => x.task.files.some(f => mentions(input, f)))
   if (candidates.length === 1) return s.history.indexOf(candidates[0])
   if (isContinue || !isReturn) return -1
-  const focus = input.split(/[：:。！？!?；;\n]/)[0].slice(0, 160)
-  const scored = s.history.map((item, index) => ({ index, score: taskMatchScore(focus, item.task) })).filter(x => x.score > 0)
+  const focus = input.split(focusSplit)[0].slice(0, 160)
+  const tokens = matchTokens(focus)
+  const scored = s.history.map((item, index) => ({ index, score: taskMatchScore(tokens, item.task) })).filter(x => x.score > 0)
     .sort((a, b) => b.score - a.score)
   if (scored.length >= 1 && scored[0].score >= 2 && (scored.length === 1 || scored[0].score > scored[1].score)) return scored[0].index
   return -1
 }
 
 export function followUp(input, s) {
-  input = input.replace(/^请问[，, ]*/, '')
-  if (/^(?:现在|接着|然后|再|顺便)?(?:请|帮我)?(?:修复|处理|检查|分析|优化|修改|corrige|arregla|réparer|behebe|corrigir|исправ|修正して|수정해)(?:一下)?(?:另|其他|其它|新项目|nuevo proyecto|otro módulo|nouveau projet|autre module|neues projekt|anderes modul|novo projeto|outro módulo|новый проект|другой модуль|新しいプロジェクト|別のモジュール|새 프로젝트|다른 모듈)/iu.test(input)) return false
+  input = input.replace(leadingPolite, '')
+  if (newProjectIntent.test(input)) return false
   if (continues.test(input)) return true
   if (startsTask.test(input) || (!s.task.turn && !s.m.pending)) return false
   if (s.task.files.some(path => mentions(input, path))) return true
   if (shortReadIntent.test(input) || compareIntent.test(input) && input.length < 40) return true
-  if (/^(?:现在|接着|然后|再|顺便)?(?:请|帮我)?(?:创建|写一|生成|设计|编写|新建|制作|crear|créer|erstelle|erstellen|criar|создай|作成|만들)/iu.test(input)) return false
+  if (createTaskIntent.test(input)) return false
   if (input.length > 160) return false
   if (followUpStatus.test(input)) return true
-  if (/[?？]$/.test(input) && followUpQuestionTerms.test(input)) return true
+  if (questionEnd.test(input) && followUpQuestionTerms.test(input)) return true
   return !!(s.m.pending || s.task.lastError) && followUpRetryPrefix.test(input)
 }
 

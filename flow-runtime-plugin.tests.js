@@ -553,6 +553,16 @@ test('测试证据解析识别 TAP 空计划、JUnit 无属性用例失败与 Pl
  assert.equal(playwright.totals.passed,3)
 })
 
+test('JUnit 空套件与 Go 包级失败按表判定',()=>{
+ for(const [text,expected] of [
+  ['<testsuite tests="0" failures="0" errors="0"></testsuite>',{framework:'junit-xml',status:'incomplete',totals:{tests:0,passed:0,failed:0,skipped:0}}],
+  ['<testsuite tests="0" failures="0" errors="2" skipped="1"></testsuite>',{framework:'junit-xml',status:'failed',totals:{tests:3,passed:0,failed:2,skipped:1}}],
+  ['{"Action":"start","Package":"pkg"}\n{"Action":"fail","Package":"pkg"}',{framework:'go-test-json',status:'failed',totals:{tests:0,passed:0,failed:1,skipped:0}}],
+  ['{"Action":"start","Package":"pkg"}\n{"Action":"output","Package":"pkg","Output":"no test files"}',null],
+  ['{"Action":"pass","Package":"pkg","Test":"TestA"}\n{"Action":"fail","Package":"pkg"}',{framework:'go-test-json',status:'failed',totals:{tests:1,passed:1,failed:1,skipped:0}}],
+ ])assert.deepEqual(parseTestEvidence(text),expected)
+})
+
 test('导入解析在缺少调用方中止信号时仍可执行',async()=>{
  const paths=[]
  const tools={async execute({calls:[call]}){paths.push(JSON.parse(call.arguments).pattern);return {results:[{callId:call.id,result:{value:{paths:['src/util.js']}}}]}}}

@@ -1,5 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { mkdirSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
 import { auditPlan, verification } from './tracker.js'
 import { requestedFiles } from './workflow.js'
 import { parseCoverage } from './coverage.js'
@@ -115,7 +117,8 @@ test('结构化测试报告优先于文本启发式并保持未知输出保守',
 })
 
 test('计划测试报告文件可提供结构化判定',async t=>{
- const {agent,j,step,tool,stats,h}=fixture(t),text='修复 parser.js 并运行测试'
+ const {agent,j,step,tool,stats,h,dir}=fixture(t),text='修复 parser.js 并运行测试'
+ agent.session.header.cwd=dir
  await step(1,text)
  await h.flow_progress({action:'plan',items:[{
   title:'验证 parser.js',acceptance:'parser.js 测试通过',files:['parser.js'],test:true,command:'node --test parser.test.js',testReport:'reports/junit.xml'
@@ -124,6 +127,7 @@ test('计划测试报告文件可提供结构化判定',async t=>{
  const calls=[]
  const tools={async execute({calls:[c]}){const args=JSON.parse(c.arguments);calls.push(c.name)
   if(c.name==='read')return {results:[{callId:c.id,result:{content:[{type:'text',text:'<path>reports/junit.xml</path>\n<type>file</type>\n<content>\n1: <testsuite tests="2" failures="0" errors="0" skipped="0">\n2: <testcase name="a"/>\n3: <testcase name="b"/>\n4: </testsuite>\n(End of file - total 4 lines)\n</content>'}]}}]}
+  mkdirSync(join(dir,'reports'),{recursive:true});writeFileSync(join(dir,'reports','junit.xml'),'<testsuite tests="2" failures="0" errors="0" skipped="0"><testcase name="a"/><testcase name="b"/></testsuite>')
   return {results:[{callId:c.id,result:{value:{exitCode:0},content:[{type:'text',text:'custom runner summary'}]}}]}
  }}
  await review(tools,j,{agent,turn:1},turn)
@@ -134,7 +138,8 @@ test('计划测试报告文件可提供结构化判定',async t=>{
 })
 
 test('计划测试报告文件中的覆盖率内容会按行号剥离后解析',async t=>{
- const {agent,j,step,tool,stats,h}=fixture(t),text='修复 parser.js 并运行测试'
+ const {agent,j,step,tool,stats,h,dir}=fixture(t),text='修复 parser.js 并运行测试'
+ agent.session.header.cwd=dir
  await step(1,text)
  await h.flow_progress({action:'plan',items:[{
   title:'验证 parser.js',acceptance:'parser.js 测试通过且覆盖率达标',files:['parser.js'],test:true,
@@ -143,6 +148,7 @@ test('计划测试报告文件中的覆盖率内容会按行号剥离后解析',
  const turn=startTurn(text,j.binding(agent),1);await tool('edit',{file_path:'parser.js'})
  const tools={async execute({calls:[c]}){const args=JSON.parse(c.arguments)
   if(c.name==='read')return {results:[{callId:c.id,result:{content:[{type:'text',text:'<path>coverage/lcov.info</path>\n<type>file</type>\n<content>\n1: TN:\n2: SF:parser.js\n3: LF:10\n4: LH:8\n5: end_of_record\n(End of file - total 5 lines)\n</content>'}]}}]}
+  mkdirSync(join(dir,'coverage'),{recursive:true});writeFileSync(join(dir,'coverage','lcov.info'),'TN:\nSF:parser.js\nLF:10\nLH:8\nend_of_record')
   return {results:[{callId:c.id,result:{value:{exitCode:0},content:[{type:'text',text:'{"tests":1,"passed":1,"failed":0}'}]}}]}
  }}
  await review(tools,j,{agent,turn:1},turn)

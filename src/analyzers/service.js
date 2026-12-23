@@ -5,6 +5,11 @@ import { ANALYZER_VERSION, maxScanChars, maxDependencies } from './sources.js'
 import { pythonDependencies, typescriptDependencies, goDependencies, rustDependencies } from './runners.js'
 
 const PREFIX_CHUNK_BYTES = 64 * 1024
+const pythonExtension = /\.py$/i
+const typescriptExtension = /\.(?:[cm]?[jt]sx?|vue)$/i
+const goExtension = /\.go$/i
+const rustExtension = /\.rs$/i
+const leadingDotSlash = /^\.\//
 
 async function readTextPrefix(file, maxChars) {
   const handle = await open(file, 'r')
@@ -50,17 +55,18 @@ export async function analyzeDependencies(tools, exec, path, state, text = '') {
   let paths = [], unavailable = false
   state.analyzerStatus ??= new Map()
   try {
-    if (/\.py$/i.test(path)) paths = await pythonDependencies(tools, exec, path, signal)
-    else if (/\.(?:[cm]?[jt]sx?|vue)$/i.test(path)) paths = await typescriptDependencies(tools, exec, path, signal)
-    else if (/\.go$/i.test(path)) paths = await goDependencies(tools, exec, path, signal)
-    else if (/\.rs$/i.test(path)) paths = await rustDependencies(tools, exec, path, signal)
+    if (pythonExtension.test(path)) paths = await pythonDependencies(tools, exec, path, signal)
+    else if (typescriptExtension.test(path)) paths = await typescriptDependencies(tools, exec, path, signal)
+    else if (goExtension.test(path)) paths = await goDependencies(tools, exec, path, signal)
+    else if (rustExtension.test(path)) paths = await rustDependencies(tools, exec, path, signal)
   } catch (error) {
     if (signal?.aborted) throw error
     unavailable = true
     paths = []
     state.analyzerStatus.set(path, { status: 'unavailable', message: error?.message ?? 'analyzer failed' })
   }
-  paths = [...new Set(paths)].filter(item => item && item !== String(path).replaceAll('\\', '/').replace(/^\.\//, '')).slice(0, maxDependencies)
+  const current = String(path).replaceAll('\\', '/').replace(leadingDotSlash, '')
+  paths = [...new Set(paths)].filter(item => item && item !== current).slice(0, maxDependencies)
   if (!unavailable) state.analyzerStatus.set(path, { status: paths.length ? 'ok' : 'empty', count: paths.length })
   if (state.analyzerStatus.size > 64) state.analyzerStatus.delete(state.analyzerStatus.keys().next().value)
   if (!unavailable) {

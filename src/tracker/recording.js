@@ -5,10 +5,20 @@ import { loadNote } from '../../progress-store.js'
 import { contextMessage } from '../../context-message.js'
 import { deriveTaskBrief, deriveTaskConstraints } from '../../task-brief.js'
 import { asArray } from '../../guards.js'
+import { canonical } from '../engine/paths.js'
 import { captureFileHashes } from './files.js'
 import { continues, followUp, mode, targetIndex, userText } from './matching.js'
 import { checklist } from './checklist.js'
 import { summary } from './summary.js'
+
+const editTools = new Set(['edit', 'write', 'apply_patch'])
+const queryTools = new Set(['read', 'glob', 'grep', 'ls', 'search'])
+const shellTools = new Set(['pwsh', 'bash'])
+const messageIdPattern = /^[a-z0-9-]{1,80}$/i
+const toolNamePattern = /^[\w.-]+$/
+const errorCodePattern = /^[A-Z_0-9]{1,20}$/
+const doneToolPattern = /^[\w.-]{1,64}$/
+const patchHeader = /^\*\*\* (?:Add File|Delete File|Update File|Move to): (.+)$/gm
 
 export function createRecording({ dir, withState }) {
   return {
@@ -28,17 +38,18 @@ export function createRecording({ dir, withState }) {
           activate(s)
           resetFocus?.()
           s.task.turn = event.turn || 0
-          if (/^[a-z0-9-]{1,80}$/i.test(msg.id || '')) s.task.messageId = msg.id
+          if (messageIdPattern.test(msg.id || '')) s.task.messageId = msg.id
           s.goal = input.slice(0, 4096)
           s.task.brief = deriveTaskBrief(input)
           s.task.constraints = deriveTaskConstraints(input)
           // For a fresh question with no tool activity, DSH history is already sufficient.
           if (!s.lastSaved && !s.history.length && !s.m.calls && !s.m.batches) s.dirty = false
         }
-        if (msg && checklist(event.agent, s).length) s.context = true
+        const hasChecklist = msg ? checklist(event.agent, s).length > 0 : false
+        if (hasChecklist) s.context = true
         if (!msg || (!s.resume && !(continues.test(input) && (s.task.turn || s.m.calls)))) return decision
         s.resume = false
-        s.context = !!checklist(event.agent, s).length
+        s.context = hasChecklist
         if (mode(s) === 'light' && index < 0 && !continues.test(input) && !s.task.done.length && !s.m.calls) return decision
         let text = summary(event.agent, s)
         let hasNote = false
@@ -63,7 +74,7 @@ export function createRecording({ dir, withState }) {
           failed = readable.length > 0 && readable.every(item => !item?.ok)
         } catch { /* Preserve the host result for other formats. */ }
       }
-      const edit = ['edit', 'write', 'apply_patch'].includes(name)
+      const edit = editTools.has(name)
       const check = verification(exec, result)
       return withState(exec.agent, async state => {
         const archived = binding?.key && binding.key !== taskKey(state)
@@ -104,20 +115,20 @@ export function createRecording({ dir, withState }) {
             if (s.stepReads !== undefined && ++s.stepReads === 2) { m.readGroups++; m.groupedReads += 2 }
             else if (s.stepReads > 2) m.groupedReads++
           }
-          const query = ['read', 'glob', 'grep', 'ls', 'search'].includes(name)
+          const query = queryTools.has(name)
           s.queries = query && !failed ? (s.queries || 0) + 1 : 0
           const key = digest(JSON.stringify([operation, failed, result?.content]))
           s.streak = s.key === key ? s.streak + 1 : 1
           s.key = key
           if (failed || check === 'failed') {
             const code = result?.error?.info?.code
-            t.lastError = (/^[\w.-]+$/.test(name) ? name : 'tool') + (/^[A-Z_0-9]{1,20}$/.test(code || '') ? '.' + code : '')
+            t.lastError = (toolNamePattern.test(name) ? name : 'tool') + (errorCodePattern.test(code || '') ? '.' + code : '')
             t.failedOp = operation
           } else if (operation === t.failedOp && (!check || check === 'passed')) {
             t.lastError = ''
             delete t.failedOp
           }
-          if (!failed && !check && !query && name !== 'compress' && /^[\w.-]{1,64}$/.test(name)) {
+          if (!failed && !check && !query && name !== 'compress' && doneToolPattern.test(name)) {
             t.done = [...t.done.filter(x => x !== name), name].slice(-6)
           }
           if (check) {
@@ -145,8 +156,9 @@ export function createRecording({ dir, withState }) {
                 if (rerun.size) {
                   t.coverage = t.coverage.filter(row => !rerun.has(row.file))
                   const stale = (t.checked ?? []).filter(f => rerun.has(f) && t.files.includes(f) && !t.outstanding.includes(f))
-                  t.outstanding = [...t.outstanding, ...stale].slice(-128)
-                  m.pending += stale.length
+                  const before = t.outstanding.length
+                  t.outstanding = [...new Set([...t.outstanding, ...stale])].slice(-128)
+                  m.pending = Math.max(0, m.pending + t.outstanding.length - before)
                   t.checked = (t.checked ?? []).filter(f => !rerun.has(f))
                   t.evidence = (t.evidence ?? []).filter(row => !rerun.has(row.file))
                   t.hashes = t.hashes.filter(row => !rerun.has(row.file))
@@ -163,29 +175,30 @@ export function createRecording({ dir, withState }) {
             t.check = ''
             t.scope = ''
             t.lastTestCommand = ''
-            const file = exec.arguments?.file_path ?? exec.arguments?.path
+            const raw = exec.arguments?.file_path ?? exec.arguments?.path
             const patch = exec.arguments?.patch ?? exec.arguments?.input ?? exec.arguments?.patchText
-            const files = new Set([file].filter(safeFile))
+            const files = new Set([typeof raw === 'string' ? canonical(raw) : raw].filter(safeFile))
             if (name === 'apply_patch' && typeof patch === 'string') {
-              for (const match of patch.matchAll(/^\*\*\* (?:Add File|Delete File|Update File|Move to): (.+)$/gm)) {
-                if (safeFile(match[1].trim())) files.add(match[1].trim())
+              for (const match of patch.matchAll(patchHeader)) {
+                const target = canonical(match[1].trim())
+                if (safeFile(target)) files.add(target)
               }
             }
             delete t.audit
             if (t.items) t.items = t.items.filter(r => !r.files.some(f => files.has(f)))
             if (t.coverage) t.coverage = t.coverage.filter(row => !files.has(row.file))
             const outstanding = new Set(t.outstanding)
-            let added = 0
+            const before = t.outstanding.length
             for (const path of files) {
               if (t.evidence) t.evidence = t.evidence.filter(e => e.file !== path)
               if (t.hashes) t.hashes = t.hashes.filter(row => row.file !== path)
               if (t.checked) t.checked = t.checked.filter(x => x !== path)
-              if (!outstanding.has(path)) { added++; outstanding.add(path) }
+              if (!outstanding.has(path)) outstanding.add(path)
               t.files = [...new Set([...t.files, path])].slice(-8)
             }
             t.outstanding = [...outstanding].slice(-128)
             m.edits++
-            m.pending += added || (files.size === 0 ? 1 : 0)
+            m.pending = Math.max(0, m.pending + t.outstanding.length - before + (files.size === 0 ? 1 : 0))
             if (canHint && !t.reminded) {
               t.reminded = true
               m.reminders++
@@ -201,7 +214,7 @@ export function createRecording({ dir, withState }) {
               check === 'failed' ? '先定位失败的测试和断言，修复后复测。' : '检查前置条件或换一种验证方法。'
             return '同一操作重复返回相同错误。停止原样重试，' + guidance
           }
-          if (!failed && s.streak === 3 && (query || ['pwsh', 'bash'].includes(name))) return '连续三次操作结果相同。复用已有证据，按需缩小查询范围。'
+          if (!failed && s.streak === 3 && (query || shellTools.has(name))) return '连续三次操作结果相同。复用已有证据，按需缩小查询范围。'
           if (query || failed || edit) {
             s.window = [...(s.window ?? []), key].slice(-6)
             if (s.window.length === 6 && new Set(s.window).size <= 3) {

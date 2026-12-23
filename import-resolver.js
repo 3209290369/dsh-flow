@@ -5,11 +5,24 @@ import { isBlockedPath } from './sensitive.js'
 import { wrapper } from './read-batch.js'
 import { filePattern, sourceExtensionPattern, maxDependencyFiles } from './workflow-config.js'
 
+const configLineNumber = /^\d+:\s?/gm
+const configEofFooter = /\n?\(End of file - total \d+ lines\)\s*$/
+const configComments = /("(?:\\.|[^"\\])*")|(\/\*[\s\S]*?\*\/|\/\/[^\r\n]*)/g
+const configCommentBody = /[^\r\n]/g
+const trailingComma = /,\s*([}\]])/g
+const drivePath = /^[a-z]:/i
+const rootedPath = /^(?:[a-z]:|\/)/i
+const leadingDotSlash = /^\.\//
+const globChars = /[*?[\]{}]/
+const excludedImportDir = /(?:^|\/)(?:node_modules|vendor|dist|build|\.git|coverage)\//i
+const importCandidate = /^(?:[\w.-]+\/)*[\w.-]+$/
+const relatedSuffix = new RegExp(`^(?:(?:/index)?\\.(?:${sourceExtensionPattern})|/__init__\\.py|/mod\\.rs|/[^/]+\\.go)$`)
+
 function parseConfig(text){
   const body=wrapper.exec(text)?.[1]??text
-  const code=body.replace(/^\d+:\s?/gm,'').replace(/\n?\(End of file - total \d+ lines\)\s*$/,'')
-    .replace(/("(?:\\.|[^"\\])*")|(\/\*[\s\S]*?\*\/|\/\/[^\r\n]*)/g,(all,string,comment)=>string??comment.replace(/[^\r\n]/g,' '))
-    .replace(/,\s*([}\]])/g,'$1')
+  const code=body.replace(configLineNumber,'').replace(configEofFooter,'')
+    .replace(configComments,(all,string,comment)=>string??comment.replace(configCommentBody,' '))
+    .replace(trailingComma,'$1')
   const start=code.indexOf('{')
   if(start<0)return
   try{return JSON.parse(code.slice(start))}catch{return}
@@ -30,12 +43,12 @@ export async function typeAliases(tools,event){
         const options=parseConfig(raw)?.compilerOptions
         if(!options?.paths||typeof options.paths!=='object')continue
         const base=String(options.baseUrl??'.')
-        if(base.startsWith('/')||/^[a-z]:/i.test(base))continue
+        if(base.startsWith('/')||drivePath.test(base))continue
         for(const [pattern,targets] of Object.entries(options.paths)){
           if(typeof pattern!=='string'||!Array.isArray(targets)||pattern.split('*').length>2)continue
           const star=pattern.indexOf('*'),prefix=star<0?pattern:pattern.slice(0,star),suffix=star<0?'':pattern.slice(star+1)
           for(const target of targets){
-            if(typeof target!=='string'||target.startsWith('/')||/^[a-z]:/i.test(target)||target.split('*').length>2)continue
+            if(typeof target!=='string'||target.startsWith('/')||drivePath.test(target)||target.split('*').length>2)continue
             aliases.push({prefix,suffix,target,base,star:star>=0})
           }
         }
@@ -62,7 +75,7 @@ export async function typeAliases(tools,event){
 }
 function unsafePath(value){
   return typeof value!=='string'||!value||value.length>300||value.includes('\\')||
-    /^(?:[a-z]:|\/)/i.test(value)||value.replace(/^\.\//,'').split('/').includes('..')||isBlockedPath(value)
+    rootedPath.test(value)||value.replace(leadingDotSlash,'').split('/').includes('..')||isBlockedPath(value)
 }
 function aliasPaths(specifier,aliases){
   const paths=[]
@@ -87,7 +100,7 @@ export async function resolveImport(tools,event,p,aliases=[]){
   if(filePattern.test(p))return [p]
   const candidates=[p,...aliasPaths(p,aliases)]
   for(const candidate of candidates){
-    const hasGlob=/[*?[\]{}]/.test(candidate)
+    const hasGlob=globChars.test(candidate)
     if(hasGlob){
       if(unsafePath(candidate))continue
       const id='flow-'+randomUUID()
@@ -97,20 +110,19 @@ export async function resolveImport(tools,event,p,aliases=[]){
       catch(error){if(event.signal?.aborted)throw error;continue}
       const row=out?.results?.[0],value=row?.result?.value
       if(row?.callId!==id||row?.result?.isError||value?.incomplete||!Array.isArray(value?.paths)||value.paths.length>5000)continue
-      const hits=[...new Set(value.paths.map(canonical).filter(x=>filePattern.test(x)&&!isBlockedPath(x)&&!/(?:^|\/)(?:node_modules|vendor|dist|build|\.git|coverage)\//i.test(x)))].sort().slice(0,maxDependencyFiles)
+      const hits=[...new Set(value.paths.map(canonical).filter(x=>filePattern.test(x)&&!isBlockedPath(x)&&!excludedImportDir.test(x)))].sort().slice(0,maxDependencyFiles)
       if(hits.length)return hits
       continue
     }
-    if(unsafePath(candidate)||!/^(?:[\w.-]+\/)*[\w.-]+$/.test(candidate))continue
+    if(unsafePath(candidate)||!importCandidate.test(candidate))continue
   const id='flow-'+randomUUID()
   const signal=AbortSignal.any([event.signal,AbortSignal.timeout(800)].filter(Boolean))
-  const escaped=candidate.replace(/[.*+?^${}()|[\]\\]/g,'\\$&')
   let out
   try{out=await tools.execute({...event,signal,calls:[{id,name:'glob',arguments:JSON.stringify({pattern:`{${candidate}.*,${candidate}/index.*,${candidate}/__init__.py,${candidate}/mod.rs,${candidate}/*.go}`})}]})}
   catch(error){if(event.signal?.aborted)throw error;continue}
   const row=out?.results?.[0],value=row?.result?.value
   if(row?.callId!==id||row?.result?.isError||value?.incomplete||!Array.isArray(value?.paths)||value.paths.length>32)continue
-  const hits=[...new Set(value.paths.map(canonical).filter(x=>!isBlockedPath(x)&&new RegExp(`^${escaped}(?:(?:/index)?\\.(?:${sourceExtensionPattern})|/__init__\\.py|/mod\\.rs|/[^/]+\\.go)$`).test(x)))]
+  const hits=[...new Set(value.paths.map(canonical).filter(x=>!isBlockedPath(x)&&x.startsWith(candidate)&&relatedSuffix.test(x.slice(candidate.length))))]
   if(hits.length===1)return hits
   if(hits.length>1&&hits.every(x=>x.endsWith('.go')))return hits.slice(0,maxDependencyFiles)
   }

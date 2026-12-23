@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto'
 import { createReadStream } from 'node:fs'
+import { stat } from 'node:fs/promises'
 import { isAbsolute, relative, resolve, sep } from 'node:path'
 import { safeFile } from '../../checkpoint-store.js'
 
@@ -14,13 +15,44 @@ function workspacePath(agent, file) {
   return insideWorkspace(rel) ? target : null
 }
 
+// Reuse a recent sha256 when the file's stat fingerprint is unchanged. Files
+// whose mtime is still fresh bypass the cache so coarse-grained timestamps
+// (e.g. FAT) cannot hide a same-tick rewrite of identical size.
+const hashCache = new WeakMap()
+const HASH_CACHE_LIMIT = 256
+const FRESH_MTIME_MS = 2000
+function cachedHash(agent, path, info) {
+  if (!agent || typeof agent !== 'object') return null
+  const cache = hashCache.get(agent)
+  const hit = cache?.get(path)
+  if (!hit || hit.mtimeMs !== info.mtimeMs || hit.ctimeMs !== info.ctimeMs || hit.size !== info.size) return null
+  if (Date.now() - info.mtimeMs <= FRESH_MTIME_MS) return null
+  cache.delete(path)
+  cache.set(path, hit)
+  return hit.sha256
+}
+function rememberHash(agent, path, info, sha256) {
+  if (!agent || typeof agent !== 'object') return
+  let cache = hashCache.get(agent)
+  if (!cache) hashCache.set(agent, cache = new Map())
+  cache.delete(path)
+  cache.set(path, { mtimeMs: info.mtimeMs, ctimeMs: info.ctimeMs, size: info.size, sha256 })
+  while (cache.size > HASH_CACHE_LIMIT) cache.delete(cache.keys().next().value)
+}
+
 async function fileHash(agent, file) {
   const path = workspacePath(agent, file)
   if (!path) return null
+  let info
+  try { info = await stat(path) } catch { return null }
+  const cached = cachedHash(agent, path, info)
+  if (cached) return cached
   try {
     const hash = createHash('sha256')
     for await (const chunk of createReadStream(path)) hash.update(chunk)
-    return hash.digest('hex')
+    const sha256 = hash.digest('hex')
+    rememberHash(agent, path, info, sha256)
+    return sha256
   } catch { return null }
 }
 

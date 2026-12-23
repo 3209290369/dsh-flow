@@ -16,6 +16,18 @@ import { recent } from './state.js'
 import { noImplicitRead, strongCodeIntent, followContextCue, codeIdentifiers, discoverIdentifiers, discover, inferPaths, discoverWorkspace } from './discovery.js'
 
 const sensitive = { test: isBlockedPath }
+const pageFooter = /\n?\(Showing lines \d+-\d+ of \d+\. Use offset=\d+ to continue\.\)\s*$/i
+const continueOnly = /^(?:继续|接着做|恢复|continue|resume)[。！! .]*$/i
+const focusAfterKeyword = /(?:函数名?|方法名?|类名?|接口|结构体|枚举|类|方法|function|class|method|interface|struct|trait|enum|def|fn|func)\s*[`"“'「]?([a-zA-Z_$][\w$]{1,63})/i
+const focusBeforeKeyword = /[`"“'「]?([a-zA-Z_$][\w$]{1,63})[`"”'」]?\s*(?:函数|方法|类|接口|结构体|枚举)/i
+const chineseLine = /(?:第\s*([1-9]\d{0,6})\s*行)/
+const labeledLine = /\blines?\s*[:#]?\s*([1-9]\d{0,6})\b/i
+const shortLine = /\bL([1-9]\d{0,6})\b/
+const deepIntent = /imports?|references?/i
+const noExpandIntent = /排除|不含|不(?:跟踪|展开)|only\s+(?:output|return|answer)/iu
+const globCandidatePattern = /[*?[\]{}]/
+const aliasCandidatePattern = /^(?:@|~\/|src\/)/
+const scopedPackagePattern = /^[a-z0-9.-]+\.[a-z]{2,}\//i
 
 // Keep file data out of system instructions.
 export async function prefetch(tools, event, decision, journal, target) {
@@ -36,7 +48,7 @@ export async function prefetch(tools, event, decision, journal, target) {
     const binding = journal?.binding?.(event.agent)
     let paths = requestedFiles(input)
     const contextCue = followContextCue.test(input)
-    if (!paths.length && (/^(?:继续|接着做|恢复|continue|resume)[。！! .]*$/i.test(input.trim()) || contextCue)) {
+    if (!paths.length && (continueOnly.test(input.trim()) || contextCue)) {
       const resumed = (journal?.resumePaths?.(event.agent) ?? []).map(canonical).filter(p => filePattern.test(p) && !sensitive.test(p))
       if (resumed.length) paths = resumed.slice(0, maxPrefetchFiles)
     }
@@ -76,9 +88,8 @@ export async function prefetch(tools, event, decision, journal, target) {
     if (startEpoch !== memory(event.agent).epoch) return decision
     if (!paths.length) return decision
     signal.throwIfAborted()
-    const focus = /(?:函数名?|方法名?|类名?|接口|结构体|枚举|类|方法|function|class|method|interface|struct|trait|enum|def|fn|func)\s*[`"“'「]?([a-zA-Z_$][\w$]{1,63})/i.exec(input)?.[1] ??
-      /[`"“'「]?([a-zA-Z_$][\w$]{1,63})[`"”'」]?\s*(?:函数|方法|类|接口|结构体|枚举)/i.exec(input)?.[1]
-    const lineMatch = paths.length === 1 && (/(?:第\s*([1-9]\d{0,6})\s*行)/.exec(input) || /\blines?\s*[:#]?\s*([1-9]\d{0,6})\b/i.exec(input) || /\bL([1-9]\d{0,6})\b/.exec(input))
+    const focus = focusAfterKeyword.exec(input)?.[1] ?? focusBeforeKeyword.exec(input)?.[1]
+    const lineMatch = paths.length === 1 && (chineseLine.exec(input) || labeledLine.exec(input) || shortLine.exec(input))
     const line = lineMatch?.[1]
     let offset = line ? Math.max(1, Number(line) - 20) : undefined
     if (focus && paths.length === 1 && !offset) {
@@ -86,18 +97,21 @@ export async function prefetch(tools, event, decision, journal, target) {
       if (cached) offset = Math.max(1, cached - 8)
     }
     const readLimit = focus ? 200 : 100
-    let report
+    let report, resultsChars = 0
     if (paths.length <= 8) {
       report = JSON.parse(await batch(tools, { paths, limit: readLimit, focus, offset, auto: true }, { ...event, signal }, budget))
+      resultsChars = JSON.stringify(report.results).length
     } else {
       const chunks = []
       for (let i = 0; i < paths.length; i += 8) chunks.push(paths.slice(i, i + 8))
       report = JSON.parse(await batch(tools, { paths: chunks[0], limit: readLimit, focus, offset, auto: true }, { ...event, signal }, budget))
+      resultsChars = JSON.stringify(report.results).length
       for (let i = 1; i < chunks.length; i++) {
-        const remaining = budget - JSON.stringify(report.results).length
+        const remaining = budget - resultsChars
         if (remaining < 600) break
         const part = JSON.parse(await batch(tools, { paths: chunks[i], limit: readLimit, focus, auto: true }, { ...event, signal }, remaining))
         report.results.push(...part.results)
+        if (part.results.length) resultsChars += JSON.stringify(part.results).length - 1
         for (const [key, value] of Object.entries(part)) {
           if (key === 'results' || key === 'limit' || key === 'parallel' || key === 'skipped' || key === 'hostLimit') continue
           if (typeof value === 'number' && typeof report[key] === 'number') report[key] += value
@@ -108,9 +122,10 @@ export async function prefetch(tools, event, decision, journal, target) {
     }
     signal.throwIfAborted()
     if (offset && report.results[0]) report.results[0].fromLine = offset
+    resultsChars = JSON.stringify(report.results).length
     const seen = new Map(paths.map(path => [pathKey(path), path]))
     const extra = async (files, options, depth, record = true) => {
-      const remaining = budget - JSON.stringify(report.results).length
+      const remaining = budget - resultsChars
       if (remaining < 600 || !files.length) return []
       const optional = AbortSignal.any([signal, AbortSignal.timeout(1800)])
       const more = JSON.parse(await batch(tools, { paths: files, limit: 60, auto: true, pipeline: true, priority: depth, ...options }, { ...event, signal: optional }, Math.min(remaining, depth ? 3500 : 5000)))
@@ -118,15 +133,18 @@ export async function prefetch(tools, event, decision, journal, target) {
         if (options.offset) row.fromLine = options.offset
         if (row.ok && depth) { state.predicted.add(row.path); row.predicted = true; row.depth = depth }
       }
-      if (record) report.results.push(...more.results)
+      if (record) {
+        report.results.push(...more.results)
+        if (more.results.length) resultsChars += JSON.stringify(more.results).length - 1
+      }
       for (const k of ['elapsedMs', 'retries', 'charsRemoved', 'tokensRemoved', 'merged']) report[k] = (report[k] || 0) + (more[k] || 0)
       if (more.tokenMeasurement === 'host-token-meter') report.tokenMeasurement = 'host-token-meter'
       return more.results.filter(r => r.ok)
     }
     try {
       let front = report.results.filter(r => r.ok && !r.redacted)
-      const deep = dependencyIntent.test(input) || /imports?|references?/i.test(input)
-      const expandDependencies = !dependencyRestriction.test(input) && !/排除|不含|不(?:跟踪|展开)|only\s+(?:output|return|answer)/iu.test(input)
+      const deep = dependencyIntent.test(input) || deepIntent.test(input)
+      const expandDependencies = !dependencyRestriction.test(input) && !noExpandIntent.test(input)
       const request = deep ? input : '关联文件'
       let lookups = 0, aliases, runtimeTrace, buildManifests
       for (let depth = 1; expandDependencies && depth <= maxDependencyDepth && front.length && seen.size < maxDependencyFiles; depth++) {
@@ -144,9 +162,9 @@ export async function prefetch(tools, event, decision, journal, target) {
           const traced = runtimeTrace.get(row.path) ?? []
           for (const candidate of new Set([...built, ...traced, ...scanned, ...analyzed, ...predicted, ...(state.coverageFiles ?? [])])) {
             if (seen.size >= maxDependencyFiles || seen.has(pathKey(candidate)) || sensitive.test(candidate)) continue
-            const globCandidate = /[*?[\]{}]/.test(candidate)
+            const globCandidate = globCandidatePattern.test(candidate)
             if (!filePattern.test(candidate) && !globCandidate && ++lookups > 3) continue
-            if (aliases === undefined && !filePattern.test(candidate) && !globCandidate && (/^(?:@|~\/|src\/)/.test(candidate) || /^[a-z0-9.-]+\.[a-z]{2,}\//i.test(candidate))) aliases = await typeAliases(tools, { agent: event.agent, signal, toolStep: event.toolStep })
+            if (aliases === undefined && !filePattern.test(candidate) && !globCandidate && (aliasCandidatePattern.test(candidate) || scopedPackagePattern.test(candidate))) aliases = await typeAliases(tools, { agent: event.agent, signal, toolStep: event.toolStep })
             const resolved = await resolveImport(tools, { agent: event.agent, signal, toolStep: event.toolStep }, candidate, aliases)
             for (const p of resolved) {
               if (seen.size >= maxDependencyFiles) break
@@ -159,7 +177,7 @@ export async function prefetch(tools, event, decision, journal, target) {
       }
       let row = report.results[0]
       if (paths.length === 1 && row?.ok && row.clipped) {
-        const stripFooter = text => text.replace(/\n?\(Showing lines \d+-\d+ of \d+\. Use offset=\d+ to continue\.\)\s*$/i, '')
+        const stripFooter = text => text.replace(pageFooter, '')
         const fragments = row?.ok ? [stripFooter(row.text)] : []
         for (let i = 0; i < 32 && row?.ok && row.clipped && report.results.length < 8; i++) {
           if (focus && row.text?.includes(focus)) break

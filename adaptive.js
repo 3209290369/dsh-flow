@@ -6,7 +6,8 @@ import {locked} from './checkpoint-store.js'
 import {hostConcurrencyLimit} from './host-limiter.js'
 
 const digest=s=>createHash('sha256').update(s).digest('hex')
-const valid=([k,n])=>/^[a-f0-9]{64}$/.test(k)&&Number.isSafeInteger(n)&&n>0&&n<=100
+const validKey=/^[a-f0-9]{64}$/
+const valid=([k,n])=>validKey.test(k)&&Number.isSafeInteger(n)&&n>0&&n<=100
 async function load(file){
   try{
     const d=JSON.parse(await readFile(file,'utf8'))
@@ -74,9 +75,12 @@ export function schedule(agent,limit,priority,signal,run){
   const job={...Promise.withResolvers(),run,signal,priority,limit:capacity,queuedAt:Date.now(),sequence:q.sequence++}
   const cancel=()=>{const i=q.waiting.indexOf(job);if(i>=0){q.waiting.splice(i,1);job.reject(signal.reason)}}
   job.cancel=cancel
-  const effective=x=>x.priority-Math.min(2,Math.floor((Date.now()-x.queuedAt)/500))
+  const effective=(x,now)=>x.priority-Math.min(2,Math.floor((now-x.queuedAt)/500))
   function drain(){
-    q.waiting.sort((a,b)=>effective(a)-effective(b)||a.sequence-b.sequence)
+    if(q.waiting.length>1){
+      const now=Date.now()
+      q.waiting.sort((a,b)=>effective(a,now)-effective(b,now)||a.sequence-b.sequence)
+    }
     while(q.waiting.length){
       const index=q.waiting.findIndex(x=>q.active<x.limit)
       if(index<0)break

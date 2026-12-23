@@ -11,6 +11,12 @@ import { lastDisplayedLine, collectCompletePageAnchors } from './pages.js'
 import { dispatch } from './dispatch.js'
 import { compact } from './compact.js'
 
+const retryableCodes = new Set(['EAGAIN', 'EBUSY', 'ETIMEDOUT'])
+const useOffset = /Use offset=(\d+) to continue\.\)\s*$/i
+const numberedPrefix = /(?:^|\n)\s*(\d+):/g
+const clippedHint = /(?:showing lines|use offset|more lines|truncated)/i
+const eofFooter = /\(End of file - total \d+ lines\)\s*$/i
+
 export async function batch(tools, options, exec, budget = textBudget(exec.agent)) {
   const { paths, limit = 80, offset, focus, auto = false, sanitizeState } = options
   if (!Array.isArray(paths) || paths.length < 1 || paths.length > 8 ||
@@ -56,14 +62,14 @@ export async function batch(tools, options, exec, budget = textBudget(exec.agent
       if (item?.callId !== calls[j].id) throw Error('读取结果与请求不匹配')
       const r = item.result
       const code = r.error?.info?.code
-      if (!round && r.isError && ['EAGAIN', 'EBUSY', 'ETIMEDOUT'].includes(code)) {
+      if (!round && r.isError && retryableCodes.has(code)) {
         backoff = Math.max(backoff, code === 'ETIMEDOUT' ? 300 : code === 'EBUSY' ? 120 : 50)
         retry.push(index)
         continue
       }
       const body = (Array.isArray(r.content) ? r.content : []).filter(x => x?.type === 'text').map(x => x.text).join('\n') || ''
       const raw = r.isError ? body : body.replace(wrapper, '$1')
-      const more = /Use offset=(\d+) to continue\.\)\s*$/i.exec(raw)
+      const more = useOffset.exec(raw)
       if (focus && raw.includes(focus) && state.epoch === epoch && exec.agent) {
         const hit = raw.split('\n').findIndex(x => x.includes(focus))
         state.symbols ??= new Map()
@@ -73,7 +79,8 @@ export async function batch(tools, options, exec, budget = textBudget(exec.agent
       const pageState = sanitizeState ?? pageSanitizeState(exec.agent, files[index], offset)
       const clean = r.isError ? raw : sanitizeContent(raw, pageState)
       if (!r.isError && pageState) {
-        const lastNumber = [...raw.matchAll(/(?:^|\n)\s*(\d+):/g)].at(-1)?.[1]
+        let lastNumber
+        for (const match of raw.matchAll(numberedPrefix)) lastNumber = match[1]
         const nextLine = more ? Number(more[1]) : lastNumber ? Number(lastNumber) + 1 : (offset ?? 1) + raw.split('\n').length
         rememberPageSanitizeState(exec.agent, files[index], pageState, nextLine)
       }
@@ -83,7 +90,7 @@ export async function batch(tools, options, exec, budget = textBudget(exec.agent
         ...(redacted ? { redacted: true } : {}),
         path: files[index], ok: !r.isError && !!raw,
         text: clean || '没有文本结果，请用原生工具核对。',
-        clipped: /(?:showing lines|use offset|more lines|truncated)/i.test(raw.slice(-180)) && !/\(End of file - total \d+ lines\)\s*$/.test(raw)
+        clipped: clippedHint.test(raw.slice(-180)) && !eofFooter.test(raw)
       }
     }
     pending = retry
@@ -117,7 +124,7 @@ export async function batch(tools, options, exec, budget = textBudget(exec.agent
   allocate(prepared, safeBudget, focus)
   for (const row of prepared) {
     if (!row.ok || !row.clipped || typeof row.text !== 'string') continue
-    if (row.lineTruncated) {
+    if (row.partialLine) {
       delete row.nextLine
       delete row.resumeLine
       continue
@@ -136,7 +143,7 @@ export async function batch(tools, options, exec, budget = textBudget(exec.agent
     if (!row.ok || !row.text || row.redacted || !exec.agent || state.epoch !== epoch) return row
     if (!exec.matchOnly && filePattern.test(row.path) && !isBlockedPath(row.path) && observe(exec.agent, row.path, row.text, !auto)) predictionRereads++
     if (offset !== undefined || exec.deferEncoding) return row
-    if (row.clipped && (row.omittedPrefix || row.resumeLine || !/^1: /u.test(row.text))) return row
+    if (row.clipped && (row.omittedPrefix || row.resumeLine || row.partialLine || !/^1: /u.test(row.text))) return row
     const delta = encode(exec.agent, row.path, row.text, { local, partial: row.clipped, force: !auto && options.limit !== undefined })
     if (!delta || JSON.stringify(delta).length >= row.text.length) return row
     return { path: row.path, ok: true, clipped: row.clipped, nextLine: row.nextLine, ...delta }

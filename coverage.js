@@ -1,9 +1,42 @@
-const normalized = value => String(value).replaceAll('\\','/').replace(/\/+/g,'/')
-  .replace(/^(?:\.\/)+/,'').replace(/\/(?:\.\/)+/g,'/')
-const ansi = value => String(value).replace(/\x1b\[[\d;]*m/g,'')
+const repeatedSlash = /\/+/g
+const leadingDotSegments = /^(?:\.\/)+/
+const internalDotSegments = /\/(?:\.\/)+/g
+const normalized = value => String(value).replaceAll('\\','/').replace(repeatedSlash,'/')
+  .replace(leadingDotSegments,'').replace(internalDotSegments,'/')
+const ansiEscape = /\x1b\[[\d;]*m/g
+const ansi = value => String(value).replace(ansiEscape,'')
 const absolutePath = /^(?:[a-z]:)?\//i
+const driveLetter = /^[a-z]:/i
+const trailingSlash = /\/?$/
+const recordSplit = /end_of_record/i
+const sourceFileLine = /^SF:(.+)$/m
+const lfLine = /^LF:(\d+)$/m
+const lhLine = /^LH:(\d+)$/m
+const brfLine = /^BRF:(\d+)$/m
+const brhLine = /^BRH:(\d+)$/m
+const fnfLine = /^FNF:(\d+)$/m
+const fnhLine = /^FNH:(\d+)$/m
+const lineBreak = /\r?\n/
+const goModeLine = /^\s*mode:\s*(?:set|count|atomic)\b/
+const goRow = /^(.+):(\d+)\.\d+,(\d+)\.\d+\s+(\d+)\s+(\d+)\s*$/
+const istanbulHeader = /^\s*File\s*\|\s*% Stmts\s*\|\s*% Branch\s*\|\s*% Funcs\s*\|\s*% Lines\s*\|/i
+const istanbulRule = /^\s*\|?\s*:?-{3,}:?(?:\s*\|\s*:?-{3,}:?)+\s*\|?\s*$/
+const istanbulRow = /^\s*(.+?)\s*\|\s*(-|\d+(?:\.\d+)?)\s*\|\s*(-|\d+(?:\.\d+)?)\s*\|\s*(-|\d+(?:\.\d+)?)\s*\|\s*(-|\d+(?:\.\d+)?)\s*\|/
+const allFiles = /^all files$/i
+const coberturaClass = /<class\b[^>]*\bfilename=["']([^"']+)["'][^>]*>/gi
+const coberturaLineRate = /\bline-rate=["']([\d.]+)["']/
+const coberturaBranchRate = /\bbranch-rate=["']([\d.]+)["']/
+const coberturaMethodRate = /<method\b[^>]*\bline-rate=["']([\d.]+)["']/gi
+const nextCoberturaClass = /<class\b/gi
+const xmlQuot = /&quot;/g
+const xmlApos = /&apos;/g
+const xmlLt = /&lt;/g
+const xmlGt = /&gt;/g
+const xmlHex = /&#x([0-9a-f]+);/gi
+const xmlDec = /&#(\d+);/g
+const xmlAmp = /&amp;/g
 function coverageMatcher(targets,cwd) {
-  const root=typeof cwd==='string' && absolutePath.test(normalized(cwd)) ? normalized(cwd).replace(/\/?$/, '/') : ''
+  const root=typeof cwd==='string' && absolutePath.test(normalized(cwd)) ? normalized(cwd).replace(trailingSlash, '/') : ''
   const paths=new Map()
   for(const target of new Set(targets)){
     if(typeof target!=='string'||!target)continue
@@ -22,7 +55,7 @@ function coverageMatcher(targets,cwd) {
     let matched
     for(const [wanted,target] of paths){
       if(!wanted||!path.endsWith('/'+wanted))continue
-      if(absolute&&!wanted.includes('/')&&path.replace(/^[a-z]:/i,'').split('/').filter(Boolean).length>2)continue
+      if(absolute&&!wanted.includes('/')&&path.replace(driveLetter,'').split('/').filter(Boolean).length>2)continue
       if(matched||!target)return
       matched=target
     }
@@ -40,10 +73,10 @@ const number = value => {
   return Number.isFinite(n) && n >= 0 && n <= 100 ? n : null
 }
 const unescapeXml = value => String(value)
-  .replace(/&quot;/g,'"').replace(/&apos;/g,"'").replace(/&lt;/g,'<').replace(/&gt;/g,'>')
-  .replace(/&#x([0-9a-f]+);/gi,(whole,hex)=>{const code=parseInt(hex,16);return code>=0&&code<=0x10ffff?String.fromCodePoint(code):whole})
-  .replace(/&#(\d+);/g,(whole,dec)=>{const code=Number(dec);return code>=0&&code<=0x10ffff?String.fromCodePoint(code):whole})
-  .replace(/&amp;/g,'&')
+  .replace(xmlQuot,'"').replace(xmlApos,"'").replace(xmlLt,'<').replace(xmlGt,'>')
+  .replace(xmlHex,(whole,hex)=>{const code=parseInt(hex,16);return code>=0&&code<=0x10ffff?String.fromCodePoint(code):whole})
+  .replace(xmlDec,(whole,dec)=>{const code=Number(dec);return code>=0&&code<=0x10ffff?String.fromCodePoint(code):whole})
+  .replace(xmlAmp,'&')
 
 export function parseCoverage(text,targets=[],{cwd}={}) {
   if(typeof text!=='string'||!Array.isArray(targets)||targets.length===0)return []
@@ -82,13 +115,13 @@ export function parseCoverage(text,targets=[],{cwd}={}) {
       if(rows.length)return unique(rows)
     }catch{}
   }
-  const records=source.split(/end_of_record/i)
+  const records=source.split(recordSplit)
   for(const record of records){
-    const file=/^SF:(.+)$/m.exec(record)?.[1]?.trim()
+    const file=sourceFileLine.exec(record)?.[1]?.trim()
     const target=file&&targetsFor(file)
-    const lines=/^LF:(\d+)$/m.exec(record),lineHits=/^LH:(\d+)$/m.exec(record)
-    const branches=/^BRF:(\d+)$/m.exec(record),branchHits=/^BRH:(\d+)$/m.exec(record)
-    const functions=/^FNF:(\d+)$/m.exec(record),functionHits=/^FNH:(\d+)$/m.exec(record)
+    const lines=lfLine.exec(record),lineHits=lhLine.exec(record)
+    const branches=brfLine.exec(record),branchHits=brhLine.exec(record)
+    const functions=fnfLine.exec(record),functionHits=fnhLine.exec(record)
     const linePercent=percent(Number(lineHits?.[1]),Number(lines?.[1]))
     if(target&&linePercent!==null)rows.push({
       file:target,linePercent,
@@ -100,22 +133,32 @@ export function parseCoverage(text,targets=[],{cwd}={}) {
   if(rows.length)return unique(rows)
 
   // Go coverprofile: mode: set|count|atomic, then file.go:startLine.startCol,endLine.endCol numStmt count
-  const goLines=source.split(/\r?\n/)
-  if(/^\s*mode:\s*(?:set|count|atomic)\b/.test(goLines[0]??'')){
-    const stats=new Map()
-    for(const line of goLines.slice(1)){
-      const m=/^(.+):(\d+)\.\d+,(\d+)\.\d+\s+(\d+)\s+(\d+)\s*$/.exec(line.trim())
+  const sourceLines=source.split(lineBreak)
+  if(goModeLine.test(sourceLines[0]??'')){
+    const reportedStats=new Map()
+    for(let index=1;index<sourceLines.length;index++){
+      const line=sourceLines[index]
+      const m=goRow.exec(line.trim())
       if(!m)continue
-      const file=targetsFor(m[1],true)
-      if(!file)continue
+      const reported=normalized(m[1])
       const total=Number(m[4]),hit=Number(m[5])
       if(!Number.isFinite(total)||total<=0)continue
-      const row=stats.get(file)??{total:0,covered:0}
+      const row=reportedStats.get(reported)??{total:0,covered:0}
       row.total+=total
       if(Number.isFinite(hit)&&hit>0)row.covered+=total
-      stats.set(file,row)
+      reportedStats.set(reported,row)
+    }
+    const stats=new Map()
+    for(const [reported,row] of reportedStats){
+      const file=targetsFor(reported,true)
+      if(!file)continue
+      // Two distinct Go import paths resolving to the same target are ambiguous;
+      // never mix their coverage into one target row.
+      if(stats.has(file))stats.set(file,null)
+      else stats.set(file,row)
     }
     for(const [file,row] of stats){
+      if(!row)continue
       const linePercent=percent(row.covered,row.total)
       if(linePercent!==null)rows.push({file,linePercent,branchPercent:null,functionPercent:null,format:'go-cover'})
     }
@@ -124,33 +167,39 @@ export function parseCoverage(text,targets=[],{cwd}={}) {
 
   // Only parse rows after an Istanbul text-table header; arbitrary Markdown or
   // log lines with pipe-separated numbers must not become coverage evidence.
-  let istanbulHeader=false
-  for(const line of source.split(/\r?\n/)){
-    if(/^\s*File\s*\|\s*% Stmts\s*\|\s*% Branch\s*\|\s*% Funcs\s*\|\s*% Lines\s*\|/i.test(line)){istanbulHeader=true;continue}
-    if(!istanbulHeader)continue
-    if(/^\s*\|?\s*:?-{3,}:?(?:\s*\|\s*:?-{3,}:?)+\s*\|?\s*$/.test(line))continue
-    const match=/^\s*(.+?)\s*\|\s*(-|\d+(?:\.\d+)?)\s*\|\s*(-|\d+(?:\.\d+)?)\s*\|\s*(-|\d+(?:\.\d+)?)\s*\|\s*(-|\d+(?:\.\d+)?)\s*\|/.exec(line)
-    if(!match||/^all files$/i.test(match[1].trim()))continue
+  let istanbulHeaderFound=false
+  for(const line of sourceLines){
+    if(istanbulHeader.test(line)){istanbulHeaderFound=true;continue}
+    if(!istanbulHeaderFound)continue
+    if(istanbulRule.test(line))continue
+    const match=istanbulRow.exec(line)
+    if(!match||allFiles.test(match[1].trim()))continue
     const file=targetsFor(match[1].trim()),linePercent=number(match[5])
     if(file&&linePercent!==null)rows.push({file,linePercent,branchPercent:number(match[3]),functionPercent:number(match[4]),format:'istanbul-text'})
   }
   if(rows.length)return unique(rows)
 
-  const classPattern=/<class\b[^>]*\bfilename=["']([^"']+)["'][^>]*>/gi
-  for(const match of source.matchAll(classPattern)){
+  for(const match of source.matchAll(coberturaClass)){
     const file=targetsFor(unescapeXml(match[1]))
     if(!file)continue
     const tag=match[0]
-    const lineRate=/\bline-rate=["']([\d.]+)["']/.exec(tag)?.[1]
-    const branchRate=/\bbranch-rate=["']([\d.]+)["']/.exec(tag)?.[1]
+    const lineRate=coberturaLineRate.exec(tag)?.[1]
+    const branchRate=coberturaBranchRate.exec(tag)?.[1]
     const linePct=lineRate===undefined?null:percentRate(lineRate)
     if(linePct===null)continue
     // Cobertura stores function coverage on nested <method line-rate="..."> elements.
-    const tail=source.slice((match.index??0)+match[0].length)
-    const nextClass=tail.search(/<class\b/i)
-    const body=nextClass<0?tail:tail.slice(0,nextClass)
-    const methodRates=[...body.matchAll(/<method\b[^>]*\bline-rate=["']([\d.]+)["']/gi)].map(x=>percentRate(x[1])).filter(x=>x!==null)
-    const functionPercent=methodRates.length?percent(methodRates.filter(rate=>rate>0).length,methodRates.length):null
+    const bodyStart=(match.index??0)+match[0].length
+    nextCoberturaClass.lastIndex=bodyStart
+    const nextClass=nextCoberturaClass.exec(source)
+    const body=source.slice(bodyStart,nextClass?nextClass.index:source.length)
+    let methodTotal=0,methodHit=0
+    for(const x of body.matchAll(coberturaMethodRate)){
+      const rate=percentRate(x[1])
+      if(rate===null)continue
+      methodTotal++
+      if(rate>0)methodHit++
+    }
+    const functionPercent=methodTotal?percent(methodHit,methodTotal):null
     rows.push({file,linePercent:linePct,
       branchPercent:branchRate===undefined?null:percentRate(branchRate),
       functionPercent,format:'cobertura'})

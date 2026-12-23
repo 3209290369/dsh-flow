@@ -36,15 +36,15 @@ function deleteAnchor(s, key) {
   unindexAnchor(s, anchor)
 }
 
-function buildAnchor(path, text, { step, partial = false, log = false, changed = false } = {}) {
-  const lines = text.split('\n'), blocks = log ? [] : sections(text), blockStarts = new Map()
+function buildAnchor(path, text, { step, partial = false, log = false, changed = false, key, lines: knownLines, blocks: knownBlocks } = {}) {
+  const lines = knownLines ?? text.split('\n'), blocks = knownBlocks ?? (log ? [] : sections(text)), blockStarts = new Map()
   for (const b of blocks) {
     const starts = blockStarts.get(b.key) ?? []
     starts.push(b.start); blockStarts.set(b.key, starts)
   }
   const positions = new Map()
   for (let i = 0; i < lines.length; i++) if (lines[i] && !positions.has(lines[i])) positions.set(lines[i], i)
-  return { blocks: blockStarts, path, key: hash(text), text, step, partial, log, lines, positions, changed }
+  return { blocks: blockStarts, path, key: key ?? hash(text), text, step, partial, log, lines, positions, changed }
 }
 
 function cacheState(agent) {
@@ -78,7 +78,7 @@ export async function restoreAnchorCache(agent) {
         if (s.anchors.has(pathKey(row.path))) continue
         const lines = row.text.split('\n')
         if (lines.length > 2000) continue
-        const anchor = buildAnchor(canonical(row.path), row.text, { step: Number.isSafeInteger(row.step) ? row.step : 0, partial: !!row.partial, log: !!row.log, changed: !!row.changed })
+        const anchor = buildAnchor(canonical(row.path), row.text, { step: Number.isSafeInteger(row.step) ? row.step : 0, partial: !!row.partial, log: !!row.log, changed: !!row.changed, lines })
         s.anchors.set(pathKey(anchor.path), anchor)
         indexAnchor(s, anchor)
         s.step = Math.max(s.step, anchor.step)
@@ -156,7 +156,8 @@ export function encode(agent, path, text, { local, partial = false, log = false,
       (!log && !partial && !eof.test(text))) return
   const s = memory(agent), p = canonical(path), pk = pathKey(p), key = hash(text)
   const old = s.anchors.get(pk)
-  const exact = [...(local?.values() ?? [])].filter(a => a.key === key)
+  const localAnchors = [...(local?.values() ?? [])]
+  const exact = localAnchors.filter(a => a.key === key)
   for (const keyPath of s.anchorHashes.get(key) ?? []) {
     const anchor = s.anchors.get(keyPath)
     if (anchor && anchor.step < s.step) exact.push(anchor)
@@ -176,23 +177,26 @@ export function encode(agent, path, text, { local, partial = false, log = false,
     const delta = Math.abs(a.text.length - text.length)
     return delta <= 4096 || delta <= Math.max(a.text.length, text.length) * .35
   }
-  const candidates = [...[...(local?.values() ?? [])].filter(close), ...[...s.anchors.values()].filter(a => a.step < s.step && close(a))]
+  const candidates = [...localAnchors.filter(close), ...[...s.anchors.values()].filter(a => a.step < s.step && close(a))]
   const lines = text.split('\n')
   if (lines.length > 2000) return
-  const blocks = log ? [] : sections(text)
+  let blocks
+  const getBlocks = () => blocks ?? (blocks = log ? [] : sections(text))
   const shared = a => {
-    if (!blocks.length) return 0
+    const current = getBlocks()
+    if (!current.length) return 0
     const seen = new Set()
-    for (const b of blocks) if (a.blocks.has(b.key)) for (let i = b.start; i <= b.end; i++) seen.add(i)
+    for (const b of current) if (a.blocks.has(b.key)) for (let i = b.start; i <= b.end; i++) seen.add(i)
     return seen.size
   }
   if (!force && text.length > 300) {
     // Match exact line ranges. Preserve every changed line and the end marker.
-    for (const a of candidates.reverse().sort((a, b) => shared(b) - shared(a)).slice(0, 12)) {
+    const ranked = candidates.reverse().map(a => ({ a, shared: shared(a) })).sort((x, y) => y.shared - x.shared).slice(0, 12)
+    for (const { a } of ranked) {
       if (log || a.log || lines.length < 3 || a.lines.length < 3 || ((partial || a.partial) && pathKey(a.path) !== pk)) continue
       if (lines.length > 1500 || a.lines.length > 1500) continue
       const matches = new Map(), usedBase = new Map()
-      for (const b of blocks) {
+      for (const b of getBlocks()) {
         const starts = a.blocks.get(b.key) ?? [], length = b.end - b.start + 1
         const j = starts.find(start => {
           const used = usedBase.get(start)
@@ -233,7 +237,7 @@ export function encode(agent, path, text, { local, partial = false, log = false,
   }
   if (old && old.step === s.step && old.key !== key) { deleteAnchor(s, pk); scheduleAnchorSave(agent); return }
   if (old) unindexAnchor(s, old)
-  const anchor = buildAnchor(p, text, { step: s.step, partial, log })
+  const anchor = buildAnchor(p, text, { step: s.step, partial, log, key, lines, blocks: getBlocks() })
   s.anchors.set(pk, anchor); indexAnchor(s, anchor); local?.set(pk, anchor); scheduleAnchorSave(agent)
   while (s.anchors.size > MAX_ANCHORS) deleteAnchor(s, s.anchors.keys().next().value)
 }

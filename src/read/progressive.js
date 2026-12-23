@@ -1,7 +1,7 @@
 import { readFile, rm } from 'node:fs/promises'
 import { canonical, memory, pathKey } from '../../engine.js'
 import { safeReadPath, textBudget } from './request.js'
-import { CURSOR_TTL_MS, abortCursor, armCursorExpiry, bucketFor, completedCursor, cursorBuckets, cursorPath, isRetiredCursor, nextCursorId, saveCursor } from './cursor-state.js'
+import { CURSOR_TTL_MS, abortCursor, armCursorExpiry, bucketFor, completedCursor, cursorBuckets, cursorGeneration, cursorPath, isRetiredCursor, nextCursorId, saveCursor } from './cursor-state.js'
 import { launchCursorTasks, nextCursorResult } from './cursor-jobs.js'
 
 export async function startProgressive(tools, args, exec, journal, binding) {
@@ -35,13 +35,16 @@ export async function startProgressive(tools, args, exec, journal, binding) {
 
 export async function nextProgressive(agent, cursorId, exec = {}) {
   if (!agent) throw Error('读取游标需要 DSH Agent 上下文。')
+  const generation = cursorGeneration(agent)
   const bucket = cursorBuckets.get(agent) ?? bucketFor(agent)
   let cursor = bucket.get(cursorId), restoreError
   if (!cursor && exec.dir) {
     try {
       const file = cursorPath(exec.dir, cursorId), saved = JSON.parse(await readFile(file, 'utf8'))
+      if (cursorGeneration(agent) !== generation) throw Error('读取游标不存在、已过期或已完成。')
       const currentEpoch = memory(agent).epoch
-      const validShape = saved && saved.id === cursorId && saved.sessionId === agent?.session?.header?.id &&
+      const validShape = saved && saved.id === cursorId && typeof saved.sessionId === 'string' && saved.sessionId &&
+        saved.sessionId === agent?.session?.header?.id &&
         Number.isFinite(saved.createdAt) && saved.createdAt <= Date.now() + 60000 &&
         Array.isArray(saved.paths) && saved.paths.length >= 1 && saved.paths.length <= 8 && saved.paths.every(safeReadPath) &&
         Array.isArray(saved.delivered) && saved.delivered.every(path => typeof path === 'string' && saved.paths.includes(path)) &&
@@ -93,11 +96,12 @@ export async function nextProgressive(agent, cursorId, exec = {}) {
   if (exec.signal?.aborted) abortCursor(cursor, 'cancelled')
   if (exec.cancel === true) abortCursor(cursor, 'cancelled')
   const result = await nextCursorResult(cursor, exec.signal, true)
+  const dir = exec.dir ?? cursor.dir
   if (cursor.closed || result.status === 'done') {
     clearTimeout(cursor.expiry)
     bucket.delete(cursor.id)
-    if (exec.dir) await rm(cursorPath(exec.dir, cursorId), { force: true }).catch(() => {})
+    if (dir) await rm(cursorPath(dir, cursorId), { force: true }).catch(() => {})
   }
-  else await saveCursor(cursor, exec.dir)
+  else await saveCursor(cursor, dir)
   return JSON.stringify(result)
 }

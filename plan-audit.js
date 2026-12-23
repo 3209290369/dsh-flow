@@ -4,6 +4,14 @@ import { validTestCommand } from './commands.js'
 
 // Use the same decision at creation, audit, restore and execution time.
 // An opt-in flag alone is not evidence that the criterion is measurable.
+const clauseSplit = /[,，;；。\n]|并且|且|\band\b/iu
+const fileMentionPattern = /(?<![\w./\\:-])(?:[\w-]+\/)*[\w-]+\.(?:js|ts|jsx|tsx|cjs|mjs|vue|py|html|css|json|md|txt|go|rs|java|kt|cs|rb|php|yaml|yml|log)(?!(?:[\w/\\-]|\.[\w/\\-]))/gi
+export const namedFiles=label=>label.match(fileMentionPattern)??[]
+const clauseDelimiter=/[，,、。；;!?！？\n]|\.(?=\s|$)/u
+const nonTokenChars=/[^\p{L}\p{N}_-]+/gu
+const tokenChars=/[\p{L}\p{N}_-]+/gu
+const cjkChar=/[\u3400-\u9fff\u3040-\u30ff\uac00-\ud7af]/
+
 export function autoAcceptanceProblem(item) {
   if(item.autoAccept!==true || item.test!==true || !validTestCommand(item.command) ||
      item.coverageRequired!==true || !validCoverage(item.minimumCoverage) ||
@@ -11,7 +19,7 @@ export function autoAcceptanceProblem(item) {
     return '自动验收需要目标文件、显式测试命令和明确最低覆盖率。'
   }
   const text=typeof item.acceptance==='string'?item.acceptance.trim():''
-  const clauses=text.split(/[,，;；。\n]|并且|且|\band\b/iu).map(part=>part.trim()).filter(Boolean)
+  const clauses=text.split(clauseSplit).map(part=>part.trim()).filter(Boolean)
   const measurable=part=>coverageIntent.test(part)||testRunIntent.test(part)||part.includes(item.command)
   if(!clauses.length || uiSemanticIntent.test(text) || !clauses.every(measurable)) {
     return '语义验收不能设置自动验收；请将其与测试及覆盖率条件分开。'
@@ -20,22 +28,21 @@ export function autoAcceptanceProblem(item) {
 }
 
 // Derive labels from session history. Never persist the original user request.
-export const namedFiles=label=>label.match(/(?<![\w./\\:-])(?:[\w-]+\/)*[\w-]+\.(?:js|ts|jsx|tsx|cjs|mjs|vue|py|html|css|json|md|txt|go|rs|java|kt|cs|rb|php|yaml|yml|log)(?!(?:[\w/\\-]|\.[\w/\\-]))/gi)??[]
 const clauseConnector=/(?<![\p{L}\p{N}_])(?:and|then|ensuite|puis|et|und|dann|y|e|и|затем|luego|depois)(?![\p{L}\p{N}_])|然后|接着|并且|以及|并(?=接入|实现|添加|增加|修复|修改|更新|优化|重构|测试|验证|运行|执行|检查|开发|创建|删除|写|完成|支持|处理|配置|集成)|(?<!合)和(?=\s*[\p{L}\p{N}_])/iu
 const requirementVerbs=/(?:实现|接入|集成|添加|增加|新增|完成|修复|修改|更新|优化|重构|开发|创建|删除|移除|编写|配置|支持|处理|调整|替换|迁移|部署|确保|覆盖|报告|说明|总结|验证|测试|检查|运行|执行|排查|定位|调试|补全|解释|审查|完善|扩展|增强|implement\w*|integrat\w*|add|create|fix|update|modify|refactor|remove|delete|write|configure|support|handle|deploy|ensure|verify|check|run|execute|test\w*|report|summar\w*|implementa\w*|integrar|agregar|añadir|corrig\w*|actualiz\w*|modific\w*|implementer|ajouter|corriger|modifier|mettre à jour|implément\w*|integrier\w*|hinzufügen|korrigier\w*|aktualisier\w*|adicionar|corrigir|implementar|atualizar|реализ\w*|интегр\w*|добав\w*|исправ\w*|обнов\w*|実装|統合|追加|修正|更新|구현|통합|추가|수정|업데이트|テスト|тест\w*|pruebas?|tests?)/giu
 const requirementStop=/^(?:的|和|与|及|并|然后|接着|the|and|then|with|for|to|a|an|of|y|e|et|und|и|в|на|der|die|das|le|la|les|un|une)$/iu
 
 function requirementsFrom(text){
-  const clauses=String(text??'').split(clauseConnector).flatMap(x=>x.split(/[，,、。；;!?！？\n]|\.(?=\s|$)/u)).map(x=>x.trim()).filter(Boolean)
+  const clauses=String(text??'').split(clauseConnector).flatMap(x=>x.split(clauseDelimiter)).map(x=>x.trim()).filter(Boolean)
   const result=[]
   for(const clause of clauses){
     if(testIntent.test(clause)||coverageIntent.test(clause)||reportingIntent.test(clause)||dependencyRestriction.test(clause))continue
     const files=namedFiles(clause)
     let rest=clause
     for(const file of files)rest=rest.split(file).join(' ')
-    rest=rest.replace(requirementVerbs,' ').replace(/[^\p{L}\p{N}_-]+/gu,' ').trim()
-    const tokens=[...new Set((rest.match(/[\p{L}\p{N}_-]+/gu)??[]).map(x=>x.toLowerCase())
-      .filter(x=>!requirementStop.test(x)&&(x.length>=2)&&( /[\u3400-\u9fff\u3040-\u30ff\uac00-\ud7af]/.test(x)||x.length>=3 )))]
+    rest=rest.replace(requirementVerbs,' ').replace(nonTokenChars,' ').trim()
+    const tokens=[...new Set((rest.match(tokenChars)??[]).map(x=>x.toLowerCase())
+      .filter(x=>!requirementStop.test(x)&&(x.length>=2)&&( cjkChar.test(x)||x.length>=3 )))]
     if(!tokens.length&&!files.length)continue
     const key=[files.join('|'),tokens.join('|')]
     if(!key.some(Boolean))continue

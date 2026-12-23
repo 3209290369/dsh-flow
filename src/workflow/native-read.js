@@ -4,13 +4,27 @@ import { pageSanitizeState, rememberPageSanitizeState } from '../read/state.js'
 
 const VALUE_DEPTH_LIMIT = 16
 const VALUE_NESTED_REDACTED = '[嵌套内容已脱敏]'
+const offsetContinuation = /Use offset=(\d+) to continue\.\)\s*$/i
+const numberedLine = /(?:^|\n)\s*(\d+):/g
+const eofFooter = /\(End of file - total \d+ lines\)\s*$/
+
+function lineCount(text) {
+  let count = 1
+  for (let i = 0; i < text.length; i++) if (text.charCodeAt(i) === 10) count++
+  return count
+}
 
 function nextPageLine(text, offset) {
-  const more = /Use offset=(\d+) to continue\.\)\s*$/i.exec(text)
+  const more = offsetContinuation.exec(text)
   if (more) return Number(more[1])
-  const numbers = [...text.matchAll(/(?:^|\n)\s*(\d+):/g)]
-  const last = numbers.at(-1)?.[1]
-  return last ? Number(last) + 1 : (Number.isSafeInteger(offset) && offset > 0 ? offset : 1) + text.split('\n').length
+  let last
+  for (const match of text.matchAll(numberedLine)) last = match[1]
+  return last ? Number(last) + 1 : (Number.isSafeInteger(offset) && offset > 0 ? offset : 1) + lineCount(text)
+}
+
+function completeBody(text) {
+  const body = wrapper.exec(text)?.[1]
+  return body && eofFooter.test(body) ? body : undefined
 }
 
 function copySanitizeState(state) {
@@ -68,17 +82,20 @@ export function nativeReadDetailed(exec, result, decision) {
   let sanitized = content
   let changed = false
   if (Array.isArray(content)) {
-    sanitized = content.map(item => {
-      if (item?.type !== 'text' || typeof item.text !== 'string') return item
+    let next = content
+    let rawText = '', firstText = true
+    for (let i = 0; i < content.length; i++) {
+      const item = content[i]
+      if (item?.type !== 'text' || typeof item.text !== 'string') continue
+      rawText += firstText ? item.text : '\n' + item.text
+      firstText = false
       const text = sanitizeContent(item.text, state)
-      if (text === item.text) return item
+      if (text === item.text) continue
       changed = true
-      return { ...item, text }
-    })
-    const rawText = content
-      .filter(item => item?.type === 'text' && typeof item.text === 'string')
-      .map(item => item.text)
-      .join('\n')
+      if (next === content) next = content.slice()
+      next[i] = { ...item, text }
+    }
+    sanitized = next
     if (rawText && state) rememberPageSanitizeState(exec.agent, filePath, state, nextPageLine(rawText, exec.arguments.offset))
   }
   let value = decision.value
@@ -99,8 +116,8 @@ export function nativeReadDetailed(exec, result, decision) {
     const single = sanitized.length === 1 && sanitized[0]?.type === 'text' && typeof sanitized[0].text === 'string'
     if (single) {
       const text = sanitized[0].text
-      const body = wrapper.exec(text)?.[1]
-      if (body && /\(End of file - total \d+ lines\)\s*$/.test(body)) {
+      const body = completeBody(text)
+      if (body) {
         return { decision: withValue({ ...decision, content: [{ ...sanitized[0], text: `${pathText}\n${body}` }] }), contentChanged: changed }
       }
     }
@@ -109,8 +126,8 @@ export function nativeReadDetailed(exec, result, decision) {
   const single = sanitized.length === 1 && sanitized[0]?.type === 'text' && typeof sanitized[0].text === 'string'
   if (!single) return { decision, contentChanged: false }
   const text = sanitized[0].text
-  const body = wrapper.exec(text)?.[1]
-  if (body && /\(End of file - total \d+ lines\)\s*$/.test(body)) {
+  const body = completeBody(text)
+  if (body) {
     return { decision: { ...decision, content: [{ ...sanitized[0], text: `${pathText}\n${body}` }] }, contentChanged: false }
   }
   return { decision, contentChanged: false }

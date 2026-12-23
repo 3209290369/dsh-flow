@@ -1,34 +1,60 @@
 import { hash } from './hash.js'
 
 const declarationKeywords = new Set(['if', 'for', 'while', 'switch', 'catch', 'with', 'match', 'return', 'throw', 'new', 'delete', 'await', 'yield'])
+const declarationLead = /^(?:#|(?:export|default|declare|abstract|sealed|partial|internal|public|private|protected|static|async|final|override|virtual|synchronized|extern|unsafe|pub|fileprivate|open|suspend|inline|operator|tailrec|external|function|class|interface|struct|trait|enum|module|impl|type|def|fn|func|fun|const|let|var)\b)/
+const nonArrowVariable = /^(?:export\s+)?(?:const|let|var)\b/
+const headingLine = /^#{1,6}\s+(.+)$/
+const classDeclaration = /^(?:(?:export|default|declare|abstract|sealed|partial|internal|public|private|protected|static|async)\s+)*(class|interface|struct|trait|enum)\s+([\w$]+)/
+const moduleDeclaration = /^module\s+([\w$]+)/
+const implDeclaration = /^(?:unsafe\s+)?impl(?:\s*<[^>]*>)?\s+(?:[\w$:<>]+\s+for\s+)?([\w$]+)/
+const typeDeclaration = /^type\s+([\w$]+)\s+(?:struct|interface)\b/
+const functionDeclaration = /^(?:export\s+)?(?:default\s+)?(?:async\s+)?function\s*\*?\s*([\w$]+)/
+const pythonDef = /^(?:async\s+)?def\s+(?:self\.)?([\w$]+[?!]?)/
+const rustFn = /^(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:unsafe\s+)?fn\s+([\w$]+)/
+const goFunc = /^func\s+(?:\([^)]*\)\s*)?([\w$]+)/
+const swiftKotlinFunc = /^(?:(?:public|private|internal|fileprivate|open|static|class|override|suspend|inline|operator|tailrec|external)\s+)*(?:func|fun)\s+(?:<[^>]*>\s*)?([\w$]+)/
+const arrowFunction = /^(?:export\s+)?(?:const|let|var)\s+([\w$]+)\s*=\s*(?:async\s*)?(?:\([^)]*\)|[\w$]+)\s*=>/
+const trailingMethod = /^\s*\*?\s*(?:(?:public|private|protected|internal|static|async|final|abstract|override|virtual|sealed|synchronized|extern)\s+)*(?:[\w$<>[\],.?]+\s+)?([A-Za-z_$][\w$]*)\s*\([^;{}]*\)\s*(?:throws\s+[\w,.\s]+)?\{\s*$/
+const upperConstantOnly = /^[A-Z_]+$/
+const hasAnyBrace = /[{}]/
+const pythonHeaderLine = /^\s*(?:(?:async\s+)?def\s+[\w$]+(?:\[[^\]]+\])?\s*\(|class\s+[\w$]+(?:\[[^\]]+\])?\s*(?:\(|:(?!:)))/
+const rubyDefStart = /^\s*(?:def|class|module)\b/
+const rubyBlockOpen = /^\s*(?:def|class|module|if|unless|case|begin|while|until|for|do)\b/
+const rubyBlockClose = /^\s*end\b/
+const statementEnd = /[;)]\s*(?:\{|$)/
+const numberedPrefix = /^\d+: ?/
 
 function declaration(raw) {
   const trimmed = raw.trim()
   const indent = raw.length - raw.trimStart().length
-  const heading = /^#{1,6}\s+(.+)$/.exec(trimmed)
+  const blockStart = raw.trimEnd().endsWith('{')
+  if (!blockStart && !declarationLead.test(trimmed)) return null
+  if (!blockStart && nonArrowVariable.test(trimmed) && !trimmed.includes('=>')) return null
+  const heading = headingLine.exec(trimmed)
   if (heading) return { kind: 'paragraph', name: heading[1].slice(0, 100), indent, braced: false }
-  let m = /^(?:(?:export|default|declare|abstract|sealed|partial|internal|public|private|protected|static|async)\s+)*(class|interface|struct|trait|enum)\s+([\w$]+)/.exec(trimmed)
+  let m = classDeclaration.exec(trimmed)
   if (m) return { kind: 'class', name: m[2].slice(0, 100), indent, braced: null }
-  m = /^module\s+([\w$]+)/.exec(trimmed)
+  m = moduleDeclaration.exec(trimmed)
   if (m) return { kind: 'class', name: m[1].slice(0, 100), indent, braced: null }
-  m = /^(?:unsafe\s+)?impl(?:\s*<[^>]*>)?\s+(?:[\w$:<>]+\s+for\s+)?([\w$]+)/.exec(trimmed)
+  m = implDeclaration.exec(trimmed)
   if (m) return { kind: 'class', name: m[1].slice(0, 100), indent, braced: null }
-  m = /^type\s+([\w$]+)\s+(?:struct|interface)\b/.exec(trimmed)
+  m = typeDeclaration.exec(trimmed)
   if (m) return { kind: 'class', name: m[1].slice(0, 100), indent, braced: null }
-  m = /^(?:export\s+)?(?:default\s+)?(?:async\s+)?function\s*\*?\s*([\w$]+)/.exec(trimmed)
+  m = functionDeclaration.exec(trimmed)
   if (m) return { kind: 'function', name: m[1].slice(0, 100), indent, braced: null }
-  m = /^(?:async\s+)?def\s+(?:self\.)?([\w$]+[?!]?)/.exec(trimmed)
+  m = pythonDef.exec(trimmed)
   if (m) return { kind: 'function', name: m[1].slice(0, 100), indent, braced: false }
-  m = /^(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:unsafe\s+)?fn\s+([\w$]+)/.exec(trimmed)
+  m = rustFn.exec(trimmed)
   if (m) return { kind: 'function', name: m[1].slice(0, 100), indent, braced: null }
-  m = /^func\s+(?:\([^)]*\)\s*)?([\w$]+)/.exec(trimmed)
+  m = goFunc.exec(trimmed)
   if (m) return { kind: 'function', name: m[1].slice(0, 100), indent, braced: null }
-  m = /^(?:(?:public|private|internal|fileprivate|open|static|class|override|suspend|inline|operator|tailrec|external)\s+)*(?:func|fun)\s+(?:<[^>]*>\s*)?([\w$]+)/.exec(trimmed)
+  m = swiftKotlinFunc.exec(trimmed)
   if (m) return { kind: 'function', name: m[1].slice(0, 100), indent, braced: null }
-  m = /^(?:export\s+)?(?:const|let|var)\s+([\w$]+)\s*=\s*(?:async\s*)?(?:\([^)]*\)|[\w$]+)\s*=>/.exec(trimmed)
+  m = arrowFunction.exec(trimmed)
   if (m) return { kind: 'function', name: m[1].slice(0, 100), indent, braced: null }
-  m = /^\s*\*?\s*(?:(?:public|private|protected|internal|static|async|final|abstract|override|virtual|sealed|synchronized|extern)\s+)*(?:[\w$<>[\],.?]+\s+)?([A-Za-z_$][\w$]*)\s*\([^;{}]*\)\s*(?:throws\s+[\w,.\s]+)?\{\s*$/.exec(raw)
-  if (m && !declarationKeywords.has(m[1]) && !/^[A-Z_]+$/.test(m[1])) return { kind: 'function', name: m[1].slice(0, 100), indent, braced: true }
+  if (!blockStart) return null
+  m = trailingMethod.exec(raw)
+  if (m && !declarationKeywords.has(m[1]) && !upperConstantOnly.test(m[1])) return { kind: 'function', name: m[1].slice(0, 100), indent, braced: true }
   return null
 }
 
@@ -78,7 +104,7 @@ function maskCode(lines, stringContinuations) {
 
 export function sections(text) {
   if (typeof text !== 'string' || !text) return []
-  const sourceLines = text.split('\n').map(line => line.replace(/^\d+: ?/, ''))
+  const sourceLines = text.split('\n').map(line => line.replace(numberedPrefix, ''))
   const stringContinuations = new Set()
   const lines = maskCode(sourceLines, stringContinuations), blocks = [], covered = new Set()
   for (let i = 0; i < lines.length; i++) {
@@ -88,12 +114,12 @@ export function sections(text) {
     if (!def) continue
     let end = i
     if (def.kind !== 'paragraph') {
-      const hasBrace = /[{}]/.test(raw)
+      const hasBrace = hasAnyBrace.test(raw)
       const uncommented = raw.split('#', 1)[0].trimEnd()
       let pythonColon = -1
       // Python functions require a parameter list. Ruby also allows bare
       // keyword parameters (`def run opt:`) and namespaced classes (`A::B`).
-      if (/^\s*(?:(?:async\s+)?def\s+[\w$]+(?:\[[^\]]+\])?\s*\(|class\s+[\w$]+(?:\[[^\]]+\])?\s*(?:\(|:(?!:)))/.test(uncommented)) {
+      if (pythonHeaderLine.test(uncommented)) {
         let depth = 0
         for (let k = 0; k < uncommented.length; k++) {
           const ch = uncommented[k]
@@ -117,13 +143,13 @@ export function sections(text) {
         }
       } else if (pythonInline) {
         end = i
-      } else if (/^\s*(?:def|class|module)\b/.test(raw) && !hasBrace) {
+      } else if (rubyDefStart.test(raw) && !hasBrace) {
         // Ruby-style `end`-delimited blocks.
         let depth = 1
         for (let j = i + 1; j < Math.min(lines.length, i + 2000); j++) {
           const line = lines[j]
-          if (/^\s*(?:def|class|module|if|unless|case|begin|while|until|for|do)\b/.test(line)) depth++
-          if (/^\s*end\b/.test(line)) { depth--; if (depth <= 0) { end = j; break } }
+          if (rubyBlockOpen.test(line)) depth++
+          if (rubyBlockClose.test(line)) { depth--; if (depth <= 0) { end = j; break } }
           end = j
         }
       } else if (hasBrace) {
@@ -142,7 +168,7 @@ export function sections(text) {
           end = j
           const delta = nextBrace(lines[j])
           if (j > i && delta) break
-          if (/[;)]\s*(?:\{|$)/.test(lines[j])) break
+          if (statementEnd.test(lines[j])) break
           if (j - i > 40) break
         }
       }

@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { tracker, verification } from './tracker.js'
+import { tracker, verification, locked } from './tracker.js'
+import { emptyState, restore, save } from './checkpoint-store.js'
 import { mkdtempSync, rmSync, writeFileSync, readFileSync, readdirSync, utimesSync, existsSync, mkdirSync } from 'node:fs'
 import { progressPaths } from './progress-store.js'
 import { apply, install } from './index.js'
@@ -13,6 +14,7 @@ import { HOST_STREAM_BRIDGE_KEY } from './host-stream.js'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { harness, fixture, contextTexts, contextText, source } from './flow-test-helpers.js'
+import { mentions } from './src/tracker/matching.js'
 
 test('重复错误按会话隔离，保留原始输出', async () => {
   const run = harness()
@@ -663,6 +665,64 @@ test('进程异常退出留下的空锁可以自动恢复',async t=>{
   assert.equal((await stats()).pending,1)
 })
 
+test('锁等待预算覆盖陈旧锁阈值，存活持有者的锁不会被抢占',async t=>{
+  const dir=mkdtempSync(join(tmpdir(),'flow-lock-'))
+  t.after(()=>rmSync(dir,{recursive:true,force:true}))
+  const path=join(dir,'state.json'),lock=path+'.lock'
+  writeFileSync(lock,'')
+  const started=Date.now()
+  assert.equal(await locked(path,async()=>'ok',{staleMs:80,waitMs:2500}),'ok')
+  assert.ok(Date.now()-started>=80)
+  assert.equal(existsSync(lock),false)
+  writeFileSync(lock,String(process.pid))
+  let ran=false
+  await assert.rejects(locked(path,async()=>{ran=true},{staleMs:40,waitMs:300}),/EEXIST|EPERM|EBUSY/)
+  assert.equal(ran,false)
+  assert.equal(readFileSync(lock,'utf8'),String(process.pid))
+})
+
+test('待验证文件超过上限时按截断后的实际数量计数',async t=>{
+  const {agent,j,stats}=fixture(t)
+  for(let i=0;i<129;i++)await j.record({agent,name:'edit',arguments:{file_path:`f${i}.js`}},{content:[]})
+  let state=await stats()
+  assert.equal(state.task.outstanding.length,128)
+  assert.equal(state.pending,128)
+  await j.record({agent,name:'edit',arguments:{file_path:'f128.js'}},{content:[]})
+  assert.equal((await stats()).pending,128)
+  await j.record({agent,name:'edit',arguments:{}},{content:[]})
+  assert.equal((await stats()).pending,129)
+})
+
+test('恢复检查点时只合并未落盘的缓冲统计，待验证计数以磁盘为准',async t=>{
+  const dir=mkdtempSync(join(tmpdir(),'flow-restore-dirty-'))
+  t.after(()=>rmSync(dir,{recursive:true,force:true}))
+  const path=join(dir,'state.json'),s=emptyState()
+  s.task.turn=1;s.task.brief='修改首页';s.m.calls=1;s.m.reads=2;s.dirty=true
+  await save(s,path,dir)
+  s.m.calls=4;s.m.reads=5;s.m.pending=2;s.dirty=true
+  const disk=JSON.parse(readFileSync(path,'utf8'))
+  disk.calls=10;disk.reads=10;disk.pending=1
+  writeFileSync(path,JSON.stringify(disk))
+  await restore(s,path)
+  assert.equal(s.m.calls,13);assert.equal(s.m.reads,13)
+  assert.equal(s.m.pending,1);assert.equal(s.dirty,true);assert.equal(s.recovered,false)
+  assert.equal(s.task.brief,'修改首页')
+})
+
+test('进度写入失败保留脏标记与错误状态，恢复后可以继续保存',async t=>{
+  const dir=mkdtempSync(join(tmpdir(),'flow-save-fail-'))
+  t.after(()=>rmSync(dir,{recursive:true,force:true}))
+  const warn=console.warn;console.warn=()=>{};t.after(()=>{console.warn=warn})
+  writeFileSync(join(dir,'blocked'),'x')
+  const s=emptyState();s.task.turn=1;s.task.brief='任务';s.m.calls=1;s.dirty=true
+  await save(s,join(dir,'blocked','state.json'),join(dir,'blocked'))
+  assert.equal(s.saveError,true);assert.equal(s.dirty,true);assert.ok(!s.lastSaved)
+  assert.deepEqual(readdirSync(dir),['blocked'])
+  await save(s,join(dir,'state.json'),dir)
+  assert.equal(s.saveError,false);assert.equal(s.dirty,false)
+  assert.ok(existsSync(join(dir,'state.json')))
+})
+
 test('运行测试期间发生的编辑仍待验证',async t=>{
   const {agent,h,step,tool,stats}=fixture(t)
   await step(1,'修改首页')
@@ -859,4 +919,31 @@ test('工作区清理失败时不报告成功，保留本地检查点以供重�
  await tool('edit',{file_path:'index.js'})
  await assert.rejects(h.flow_progress({action:'clear',scope:'workspace'},{agent}))
  assert.equal(existsSync(checkpointPath),true)
+})
+
+test('仅计数变化时不重写工作区共享进度，任务变化后才同步',async t=>{
+ const {dir,agent,step,tool,j}=fixture(t)
+ agent.session.header.cwd=dir
+ const {projectProgress}=progressPaths(agent,dir)
+ await step(1,'修复 a.js')
+ await tool('edit',{file_path:'a.js'})
+ await j.flush(agent)
+ assert.equal(existsSync(projectProgress),true)
+ const before=readFileSync(projectProgress,'utf8')
+ await new Promise(resolve=>setTimeout(resolve,20))
+ await tool('glob',{pattern:'*.js'})
+ await j.flush(agent)
+ assert.equal(readFileSync(projectProgress,'utf8'),before)
+ await tool('edit',{file_path:'b.js'})
+ await j.flush(agent)
+ const after=readFileSync(projectProgress,'utf8')
+ assert.notEqual(after,before)
+ assert.match(after,/"files":\["a\.js","b\.js"\]/)
+})
+
+test('文件名提及匹配缓存复用正则且不串边界状态',()=>{
+ assert.equal(mentions('修复 a.js 的问题','a.js'),true)
+ assert.equal(mentions('修复 a.js 的问题','a.js'),true)
+ assert.equal(mentions('查看 xa.js','a.js'),false)
+ assert.equal(mentions('查看 a.jsx','a.js'),false)
 })

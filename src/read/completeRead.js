@@ -6,6 +6,9 @@ import { textBudget } from './request.js'
 import { collectCompletePageAnchors, numberedPage, sameLines } from './pages.js'
 import { pageSanitizeState } from './state.js'
 
+const pageFooter = /(?:\r?\n)+\(Showing lines \d+-\d+ of \d+\. Use offset=\d+ to continue\.\)\s*$/i
+const metaKeys = ['elapsedMs', 'duplicatesSkipped', 'retries', 'merged', 'charsRemoved', 'tokensRemoved']
+
 async function matchRemainingPages(tools, exec, path, prefix, offset, pagesLeft, epoch, record) {
   const state = memory(exec.agent)
   const first = numberedPage(prefix, 1)
@@ -46,7 +49,7 @@ export async function completeRead(tools, args, exec, budget = textBudget(exec.a
   let offset = 1, last, redacted = false, page = 0, used = 0
   const meta = { elapsedMs: 0, duplicatesSkipped: 0, retries: 0, merged: 0, charsRemoved: 0, tokensRemoved: 0, tokenMeasurement: 'unavailable' }
   const record = report => {
-    for (const key of Object.keys(meta)) if (key !== 'tokenMeasurement') meta[key] += report[key] || 0
+    for (const key of metaKeys) meta[key] += report[key] || 0
     if (report.tokenMeasurement === 'host-token-meter') meta.tokenMeasurement = 'host-token-meter'
   }
   for (; page < 32; page++) {
@@ -58,7 +61,7 @@ export async function completeRead(tools, args, exec, budget = textBudget(exec.a
     if (page === 0 && !row.ok) return raw
     record(report)
     if (!row.ok) { last = row; break }
-    const body = row.text.replace(/(?:\r?\n)+\(Showing lines \d+-\d+ of \d+\. Use offset=\d+ to continue\.\)\s*$/i, '')
+    const body = row.text.replace(pageFooter, '')
     parts.push(body); visiblePages.push(row); used += body.length + Number(page > 0); last = row
     redacted ||= !!row.redacted
     if (!row.clipped) break

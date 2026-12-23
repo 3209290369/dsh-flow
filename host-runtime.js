@@ -7,6 +7,7 @@ import { randomUUID } from 'node:crypto'
 import { asArray } from './guards.js'
 
 const MAX_CONTEXTS=8
+const lineBreak=/\r?\n/
 let continuationSeq=0
 let seenCursorsByAgent=new WeakMap()
 
@@ -15,7 +16,7 @@ function parseLastObject(text){
     const whole=JSON.parse(text)
     if(whole&&typeof whole==='object')return whole
   }catch{}
-  const lines=String(text).split(/\r?\n/)
+  const lines=String(text).split(lineBreak)
   for(let i=lines.length-1;i>=0;i--){
     const line=lines[i].trim()
     if(!line.startsWith('{')||!line.endsWith('}'))continue
@@ -26,7 +27,13 @@ function parseLastObject(text){
 
 function messageText(message){
   const content=Array.isArray(message?.content)?message.content:[]
-  return content.filter(item=>item?.type==='text'&&typeof item.text==='string').map(item=>item.text).join('\n')
+  let text='',first=true
+  for(const item of content){
+    if(item?.type!=='text'||typeof item.text!=='string')continue
+    text+=first?item.text:'\n'+item.text
+    first=false
+  }
+  return text
 }
 
 function continuationFromMessage(message){

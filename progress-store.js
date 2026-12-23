@@ -11,9 +11,15 @@ const notesLimit=()=>{
   return Number.isFinite(value)?Math.max(4,Math.min(200,Math.floor(value))):64
 }
 
+const backslash = /\\/g
+const repeatedSlash = /\/+/g
+const trailingSlash = /\/+$/
+const projectKeyCache = new Map()
+const sessionHashCache = new Map()
+
 export function normalizeProjectPath(cwd){
   if(typeof cwd!=='string'||!cwd.trim())return ''
-  let value=cwd.trim().replace(/\\/g,'/').replace(/\/+/g,'/').replace(/\/+$/,'')
+  let value=cwd.trim().replace(backslash,'/').replace(repeatedSlash,'/').replace(trailingSlash,'')
   if(value.length===2&&value[1]===':')value+='/'
   if(!value)value='/'
   return process.platform==='win32'?value.toLowerCase():value
@@ -21,12 +27,30 @@ export function normalizeProjectPath(cwd){
 
 export function projectKey(agent){
   const cwd=normalizeProjectPath(agent?.session?.header?.cwd)
-  return cwd?digest('project:'+cwd):''
+  if(!cwd)return ''
+  let key=projectKeyCache.get(cwd)
+  if(!key){
+    key=digest('project:'+cwd)
+    if(projectKeyCache.size>=64)projectKeyCache.delete(projectKeyCache.keys().next().value)
+    projectKeyCache.set(cwd,key)
+  }
+  return key
+}
+
+function sessionDigest(session){
+  if(typeof session!=='string'||!session)return ''
+  let hash=sessionHashCache.get(session)
+  if(!hash){
+    hash=digest(session)
+    if(sessionHashCache.size>=128)sessionHashCache.delete(sessionHashCache.keys().next().value)
+    sessionHashCache.set(session,hash)
+  }
+  return hash
 }
 
 export function progressPaths(agent,dir){
   const session=agent?.session?.header?.id
-  const sessionHash=typeof session==='string'&&session?digest(session):''
+  const sessionHash=sessionDigest(session)
   const project=projectKey(agent)
   const sessionNote=sessionHash?join(dir,sessionHash+'.json'):null
   const projectDir=project?join(dir,'projects'):null
@@ -65,15 +89,21 @@ const cleanNote = value => sanitizeContent(String(value ?? '')).slice(0,1500)
 
 function noteEntries(saved){
   if(!saved)return []
-  if(Array.isArray(saved.notes))return saved.notes.filter(x=>x&&typeof x.note==='string').map(x=>({...x,note:cleanNote(x.note)}))
+  if(Array.isArray(saved.notes)){
+    const entries=[]
+    for(const x of saved.notes)if(x&&typeof x.note==='string')entries.push({...x,note:cleanNote(x.note)})
+    return entries
+  }
   if(typeof saved.note==='string')return [{...saved,note:cleanNote(saved.note)}]
   return []
 }
 
 function newest(entries){
-  const copy=[...entries]
-  copy.sort((a,b)=>String(a.savedAt||'').localeCompare(String(b.savedAt||'')))
-  return copy.at(-1)
+  let best
+  for(const entry of entries){
+    if(!best||String(entry.savedAt||'').localeCompare(String(best.savedAt||''))>=0)best=entry
+  }
+  return best
 }
 
 export async function loadNotes(agent,dir){
@@ -210,7 +240,8 @@ export async function hydrateSharedProgress(state,agent,dir){
       if(slot.task.turn||slot.task.brief)history.push({task:slot.task,pending:itemPending})
     }
   }
-  state.history=history.filter(x=>taskKey(x)!==taskKey(state)).slice(-historyLimit())
+  const currentKey=taskKey(state)
+  state.history=history.filter(x=>taskKey(x)!==currentKey).slice(-historyLimit())
   state.resume=!!(state.task.turn||state.task.brief)
   state.context=false
   state.goal=''

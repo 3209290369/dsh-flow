@@ -4,8 +4,16 @@ import { asArray } from '../../guards.js'
 import { encode, maxDependencies, pythonSource, typescriptSource } from './sources.js'
 import { parseAnalyzerOutput, safeRelative, parseOutput } from './parse.js'
 
+const shellName = process.platform === 'win32' ? 'pwsh' : 'bash'
+const pythonName = process.platform === 'win32' ? 'python' : 'python3'
+const pythonFallbacks = process.platform === 'win32' ? ['py', 'python3', 'python'] : ['python']
+const unsafeGoPath = /['"\r\n\0]/
+const trailingSlash = /\/$/
+const lineBreak = /\r?\n/
+const leadingDotSlash = /^\.\//
+
 async function shell(tools, agent, signal, command) {
-  const name = process.platform === 'win32' ? 'pwsh' : 'bash'
+  const name = shellName
   const id = `flow-${randomUUID()}`
   const response = await tools.execute({ agent, signal, pipeline: true, calls: [{ id, name, arguments: JSON.stringify({ command, timeoutMs: 8000 }) }] })
   const row = response?.results?.[0]
@@ -17,11 +25,10 @@ async function shell(tools, agent, signal, command) {
 }
 
 export async function pythonDependencies(tools, exec, path, baseSignal) {
-  const shellName = process.platform === 'win32' ? 'python' : 'python3'
   const script = encode(pythonSource), target = encode(path)
   const overall = AbortSignal.any([baseSignal, AbortSignal.timeout(9000)].filter(Boolean))
   let lastError
-  for (const interpreter of [...new Set([shellName, ...(process.platform === 'win32' ? ['py', 'python3', 'python'] : ['python'])])]) {
+  for (const interpreter of [...new Set([pythonName, ...pythonFallbacks])]) {
     const signal = AbortSignal.any([overall, AbortSignal.timeout(4000)].filter(Boolean))
     try {
       const out = await shell(tools, exec.agent, signal, `${interpreter} -c "import base64;exec(base64.b64decode('${script}').decode())" '${target}'`)
@@ -40,18 +47,18 @@ export async function typescriptDependencies(tools, exec, path, baseSignal) {
 
 export async function goDependencies(tools, exec, path, baseSignal) {
   const slash = path.replaceAll('\\', '/'), dir = posix.dirname(slash)
-  if (/['"\r\n\0]/.test(dir)) throw Error('analyzer unavailable: unsafe path')
+  if (unsafeGoPath.test(dir)) throw Error('analyzer unavailable: unsafe path')
   const signal = AbortSignal.any([baseSignal, AbortSignal.timeout(8000)].filter(Boolean))
   const out = await shell(tools, exec.agent, signal, `go list -deps -f '{{.Dir}}|{{range .GoFiles}}{{.}};{{end}}{{range .CgoFiles}}{{.}};{{end}}{{range .TestGoFiles}}{{.}};{{end}}{{range .XTestGoFiles}}{{.}};{{end}}' './${dir}'`)
   if (!out) return []
-  const cwd = exec.agent?.session?.header?.cwd?.replaceAll('\\', '/').replace(/\/$/, '')
+  const cwd = exec.agent?.session?.header?.cwd?.replaceAll('\\', '/').replace(trailingSlash, '')
   if (!cwd) return []
   const found = []
-  for (const line of out.split(/\r?\n/)) {
+  for (const line of out.split(lineBreak)) {
     const [directory, files = ''] = line.split('|')
     if (!directory || !files) continue
     for (const file of files.split(';').filter(Boolean)) {
-      const absolute = `${directory.replaceAll('\\', '/').replace(/\/$/, '')}/${file}`
+      const absolute = `${directory.replaceAll('\\', '/').replace(trailingSlash, '')}/${file}`
       if (absolute.toLowerCase().startsWith(cwd.toLowerCase() + '/')) found.push(safeRelative(absolute.slice(cwd.length + 1)))
     }
   }
@@ -62,12 +69,12 @@ export async function rustDependencies(tools, exec, path, baseSignal) {
   const signal = AbortSignal.any([baseSignal, AbortSignal.timeout(8000)].filter(Boolean))
   const out = await shell(tools, exec.agent, signal, 'cargo metadata --format-version 1 --no-deps')
   if (!out) return []
-  const cwd = exec.agent?.session?.header?.cwd?.replaceAll('\\', '/').replace(/\/$/, '')
+  const cwd = exec.agent?.session?.header?.cwd?.replaceAll('\\', '/').replace(trailingSlash, '')
   if (!cwd) return []
   try {
     const metadata = parseAnalyzerOutput(out), found = []
     if (!metadata) return []
-    const relativePath = String(path).replaceAll('\\', '/').replace(/^\.\//, '')
+    const relativePath = String(path).replaceAll('\\', '/').replace(leadingDotSlash, '')
     const current = `${cwd}/${relativePath}`.toLowerCase()
     const packages = (metadata.packages ?? []).filter(pkg => {
       const manifest = String(pkg.manifest_path ?? '').replaceAll('\\', '/')

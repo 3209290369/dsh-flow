@@ -1,7 +1,9 @@
 export const wrapper = /^<path>[^\r\n]+<\/path>\r?\n<type>file<\/type>\r?\n<content>\r?\n([\s\S]*)\r?\n<\/content>$/
 
+const pathControlChar = /[\x00-\x1f\x7f:]/
+const rootedPath = /^(?:[a-z]:|[/\\])/i
 export const safeReadPath = path => typeof path === 'string' && !!path.trim() && path.length <= 4096 &&
-  !/[\x00-\x1f\x7f:]/.test(path) && !/^(?:[a-z]:|[/\\])/i.test(path) && !path.replaceAll('\\', '/').split('/').includes('..')
+  !pathControlChar.test(path) && !rootedPath.test(path) && !path.replaceAll('\\', '/').split('/').includes('..')
 
 // Use the last completed request as an estimate, never as an exact token balance.
 export function textBudget(agent, extra = 0) {

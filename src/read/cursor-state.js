@@ -1,8 +1,11 @@
 import { createHash, randomUUID } from 'node:crypto'
+import { readFileSync, readdirSync, rmSync } from 'node:fs'
 import { mkdir, readdir, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 
 const cursorBuckets = new WeakMap()
+const cursorDirs = new WeakMap()
+const cursorGenerations = new WeakMap()
 const completedCursors = new Map()
 const retiredCursors = new Set()
 const COMPLETED_TTL_MS = 60 * 1000
@@ -21,17 +24,42 @@ export function contentHash(row) {
   return createHash('sha256').update(row.text).digest('hex')
 }
 
-export function resetReadCursors(agent) {
+export function cursorGeneration(agent) {
+  return agent && (typeof agent === 'object' || typeof agent === 'function') ? cursorGenerations.get(agent) ?? 0 : 0
+}
+
+export function resetReadCursors(agent, dir) {
+  if (agent && (typeof agent === 'object' || typeof agent === 'function')) cursorGenerations.set(agent, cursorGeneration(agent) + 1)
   const bucket = cursorBuckets.get(agent)
-  if (bucket) for (const cursor of bucket.values()) abortCursor(cursor, 'cleared')
+  if (bucket) for (const cursor of bucket.values()) {
+    abortCursor(cursor, 'cleared')
+    const cursorDir = cursor.dir ?? dir
+    if (cursorDir) try { rmSync(cursorPath(cursorDir, cursor.id), { force: true }) } catch {}
+  }
   cursorBuckets.delete(agent)
   const sid = agent?.session?.header?.id
+  removeSessionCursors(dir ?? cursorDirs.get(agent), sid)
   for (const [id, entry] of completedCursors) if (!sid || entry.sessionId === sid) completedCursors.delete(id)
 }
 
 export function cursorPath(dir, id) { return join(dir, 'cursors', createHash('sha256').update(id).digest('hex') + '.json') }
 
 export function removeCursorFile(cursor) { if (cursor.dir) rm(cursorPath(cursor.dir, cursor.id), { force: true }).catch(() => {}) }
+
+function removeSessionCursors(dir, sessionId) {
+  if (!dir || typeof sessionId !== 'string' || !sessionId) return
+  const folder = join(dir, 'cursors')
+  try {
+    for (const name of readdirSync(folder)) {
+      if (!name.endsWith('.json')) continue
+      const file = join(folder, name)
+      try {
+        const saved = JSON.parse(readFileSync(file, 'utf8'))
+        if (saved?.sessionId === sessionId) rmSync(file, { force: true })
+      } catch {}
+    }
+  } catch {}
+}
 
 function retireCursor(id) {
   if (!id) return
@@ -119,20 +147,24 @@ export function bucketFor(agent) {
 
 export async function saveCursor(cursor, dir) {
   if (!dir) return
+  if (cursor.agent && (typeof cursor.agent === 'object' || typeof cursor.agent === 'function')) cursorDirs.set(cursor.agent, dir)
   if (cursor.closed) {
     if (cursor.closed === 'done') await mkdir(join(dir, 'cursors'), { recursive: true }).catch(() => {})
     return
   }
   sweepExpiredCursors(dir).catch(() => {})
-  let temp
+  let temp, target
   try {
     await mkdir(join(dir, 'cursors'), { recursive: true })
-    const target = cursorPath(dir, cursor.id)
+    if (cursor.closed) return
+    target = cursorPath(dir, cursor.id)
     temp = `${target}.${randomUUID()}`
     await writeFile(temp, JSON.stringify({ id: cursor.id, sessionId: cursor.sessionId, createdAt: cursor.createdAt,
       paths: cursor.paths, delivered: [...cursor.deliveredPaths], dedup: [...cursor.dedupAnchors],
       args: cursor.args, bindingKey: cursor.bindingKey, total: cursor.total, epoch: cursor.epoch }))
+    if (cursor.closed) { await rm(temp, { force: true }).catch(() => {}); return }
     await rename(temp, target)
+    if (cursor.closed) await rm(target, { force: true }).catch(() => {})
   } catch {}
   finally { if (temp) await rm(temp, { force: true }).catch(() => {}) }
 }

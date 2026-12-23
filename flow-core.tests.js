@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { tracker, auditPlan, verification } from './tracker.js'
-import { mkdtempSync, rmSync, writeFileSync, readFileSync, readdirSync, mkdirSync, existsSync, symlinkSync, realpathSync } from 'node:fs'
+import { mkdtempSync, rmSync, writeFileSync, readFileSync, readdirSync, mkdirSync, existsSync, symlinkSync, realpathSync, utimesSync } from 'node:fs'
 import { apply, install } from './index.js'
 import { batch, progress, compact, prefetch, requestedFiles, nativeRead } from './workflow.js'
 import { safeReadPath } from './read-batch.js'
@@ -10,6 +10,7 @@ import { mkdtemp, rmdir } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, dirname, relative, resolve } from 'node:path'
 import { pathToFileURL, fileURLToPath } from 'node:url'
+import { readPagedText } from './src/read/report.js'
 import { parseCoverage } from './coverage.js'
 import { scanDependencies } from './dependencies.js'
 import { pathKey, encode, memory, canonical, observe, observeCoverage } from './engine.js'
@@ -17,7 +18,7 @@ import { analyzeDependencies, parseAnalyzerOutput } from './analyzers.js'
 import { evaluatePlanCases } from './plan-eval.mjs'
 import { executeToolStream, supportsToolStream } from './stream-adapter.js'
 import { validTestCommand } from './commands.js'
-import { markConfiguredCheck } from './test-verification.js'
+import { markChecked, markConfiguredCheck } from './test-verification.js'
 import { detectTestRunners } from './runners.js'
 import { configureHostConcurrency, hostConcurrencyLimit } from './host-limiter.js'
 import { modelConcurrencyStats, resetHostRuntimeForTests } from './host-runtime.js'
@@ -461,8 +462,8 @@ test('安装辅助脚本使用显式指定的 DSH profile 并复制验证文档�
     assert.equal(realpathSync(join(profile,'node_modules','dsh-flow')),realpathSync(join(profile,'vendor','dsh-flow')))
     assert.ok(readFileSync(join(profile,'vendor','dsh-flow','engine.js'),'utf8').includes("export { canonical, pathKey } from './src/engine/paths.js'"))
     assert.ok(existsSync(join(profile,'vendor','dsh-flow','src','engine','paths.js')))
-    assert.ok(readFileSync(join(profile,'vendor','dsh-flow','verification-3.4.4.md'),'utf8').length>0)
-    assert.equal(JSON.parse(readFileSync(join(profile,'vendor','dsh-flow','package.json'),'utf8')).version,'3.4.4')
+    assert.ok(readFileSync(join(profile,'vendor','dsh-flow','verification-3.4.5.md'),'utf8').length>0)
+    assert.equal(JSON.parse(readFileSync(join(profile,'vendor','dsh-flow','package.json'),'utf8')).version,'3.4.5')
     assert.ok(readFileSync(join(profile,'vendor','dsh-flow','plan-eval.mjs'),'utf8').includes('evaluatePlanCases'))
     assert.equal(existsSync(join(profile,'vendor','dsh-flow','runtime-trace','python','__pycache__')),false)
     assert.equal(existsSync(join(profile,'vendor','dsh-flow','host-patch')),false)
@@ -664,6 +665,46 @@ test('验收记录保存文件哈希，文件被外部修改后自动撤回验�
  assert.equal(changed.task.hashes.length,0)
 })
 
+test('分页读取公共模块按 offset 拼接并剥离行号、包装标签与页脚',async()=>{
+ const offsets=[]
+ const call=async(name,args)=>{
+  offsets.push({name,file:args.file_path,offset:args.offset,limit:args.limit})
+  return args.offset===1
+   ? {content:[{type:'text',text:'<path>r.txt</path>\n<type>file</type>\n<content>\n1: alpha\n2: beta\n(Showing lines 1-2 of 3. Use offset=3 to continue.)\n</content>'}]}
+   : {content:[{type:'text',text:'3: gamma\n(End of file - total 3 lines)'}]}
+ }
+ assert.equal(await readPagedText(call,'r.txt',{maxPages:8}),'alpha\nbeta\ngamma')
+ assert.deepEqual(offsets,[{name:'read',file:'r.txt',offset:1,limit:200},{name:'read',file:'r.txt',offset:3,limit:200}])
+ assert.equal(await readPagedText(async()=>({isError:true}),'x'),undefined)
+ assert.equal(await readPagedText(async()=>({content:[{type:'text',text:''}]}),'x'),'')
+ const literal=await readPagedText(async()=>({content:[{type:'text',text:'<path>x</path>\n<type>file</type>\n<content>\n1: head\n2: </content>\n3: tail\n</content>'}]}),'x')
+ assert.equal(literal,'head\n</content>\ntail')
+})
+
+test('文件时间戳较旧时复用哈希缓存，改回旧时间戳的改写仍被发现',async t=>{
+ const dir=mkdtempSync(join(tmpdir(),'flow-hash-cache-'))
+ const cwd=mkdtempSync(join(tmpdir(),'flow-hash-cache-project-'))
+ t.after(()=>{rmSync(dir,{recursive:true,force:true});rmSync(cwd,{recursive:true,force:true})})
+ const file=join(cwd,'a.js'), old=new Date(Date.now()-60000)
+ writeFileSync(file,'export const value = 1\n')
+ utimesSync(file,old,old)
+ const history=[]
+ const agent={session:{header:{id:'hash-cache-session',cwd,snapshotEvents:()=>history}}}
+ const journal=tracker(dir)
+ const message={role:'user',source:{kind:'user'},content:[{type:'text',text:'修改 a.js 并运行测试'}]}
+ history.push({type:'turn/start',data:{turn:1}},{type:'user/message',data:message})
+ await journal.step({agent,turn:1},{messages:[message]})
+ await journal.record({agent,name:'edit',arguments:{file_path:'a.js'}},{content:[]},false,0)
+ await journal.record({agent,name:'pwsh',arguments:{command:'node --test a.test.js'}},{value:{exitCode:0},content:[{text:'1 passed'}]},false,0)
+ assert.equal((await journal.stats(agent)).task.hashes.length,1)
+ assert.equal((await journal.stats(agent)).pending,0)
+ writeFileSync(file,'export const value = 2\n')
+ utimesSync(file,old,old)
+ const changed=await journal.stats(agent)
+ assert.equal(changed.pending,1)
+ assert.deepEqual(changed.task.outstanding,['a.js'])
+})
+
 test('架构护栏：外观导出契约保持稳定',async()=>{
  const rootDir=fileURLToPath(new URL('.',import.meta.url))
  const contracts={
@@ -777,6 +818,23 @@ test('单文件覆盖率计划项在覆盖率未达标前不会清除待验证�
  assert.equal(task.evidence.length,1)
 })
 
+test('定向测试匹配兼容 CamelCase 测试后缀并区分 Go 包范围',()=>{
+ const run=(outstanding,command,text='OK (3 tests, 1 assertion)')=>{
+  const task={outstanding:[...outstanding],files:[...outstanding],evidence:[]}
+  const metrics={pending:outstanding.length,edits:1}
+  markChecked(task,metrics,{name:'pwsh',arguments:{command}},{content:[{type:'text',text}]})
+  return {checked:task.checked??[],evidence:task.evidence.map(e=>e.file),pending:metrics.pending}
+ }
+ assert.deepEqual(run(['src/User.php'],'vendor/bin/phpunit tests/UserTest.php'),{checked:['src/User.php'],evidence:['src/User.php'],pending:0})
+ assert.deepEqual(run(['src/user.rb'],'bundle exec rspec spec/user_spec.rb'),{checked:['src/user.rb'],evidence:['src/user.rb'],pending:0})
+ assert.deepEqual(run(['src/Late.php'],'vendor/bin/phpunit src/Latest.php'),{checked:[],evidence:[],pending:1})
+ assert.deepEqual(run(['pkg/a.go'],'go test ./pkg','ok  example/pkg  0.01s'),{checked:['pkg/a.go'],evidence:['pkg/a.go'],pending:0})
+ assert.deepEqual(run(['main.go'],'go test ./','ok  example  0.01s'),{checked:['main.go'],evidence:['main.go'],pending:0})
+ assert.deepEqual(run(['pkg/a.go'],'go test ./...','ok  example/pkg  0.01s'),{checked:[],evidence:[],pending:1})
+ assert.deepEqual(run(['pkg/a.go','pkg/b.go'],'go test ./pkg','ok  example/pkg  0.01s'),{checked:[],evidence:[],pending:2})
+ assert.deepEqual(run(['pkg/a.go'],'go test ./pkg','2 skipped'),{checked:[],evidence:[],pending:1})
+})
+
 test('路径校验拒绝 Windows 数据流冒号并统一 Windows 绝对路径键',()=>{
  assert.equal(safeFile('src/.env:stream.txt'), false)
  assert.equal(safeReadPath('notes.txt:secret'), false)
@@ -856,6 +914,17 @@ test('分页脱敏跨过 DSH 页脚并按源文件缩进结束',()=>{
  sanitizeContent('1:   password: >\n(Showing lines 1-1 of 4. Use offset=2 to continue.)',state)
  assert.equal(sanitizeContent('2:     first-value\r\n3:     second-value\r\n4:   label: visible',state),
   '2:     [敏感内容已脱敏]\r\n3:     [敏感内容已脱敏]\r\n4:   label: visible')
+})
+
+test('无敏感标记文本跳过逐行扫描，携带跨页状态时仍执行脱敏',()=>{
+ const plain='const value = 1\nreturn value'
+ assert.equal(containsSecretContent(plain),false)
+ assert.equal(sanitizeContent(plain),plain)
+ assert.equal(sanitizeContent('plainbase64line===',{inKey:true}),'[私钥内容已脱敏]')
+ assert.equal(sanitizeContent('  k9x2m8q7',{pendingField:{indent:0,block:true}}),'  [敏感内容已脱敏]')
+ assert.equal(isBlockedPath('.env'),true)
+ assert.equal(isBlockedPath('.env'),true)
+ assert.equal(isBlockedPath('src/env.js'),false)
 })
 
 test('全新工作区清理不抛 ENOENT 且持久化备注会脱敏',async t=>{

@@ -6,6 +6,55 @@ import { skipReadingIntent, noReadExtraIntent, compareIntent, fileNounIntent, su
 import { recent } from './state.js'
 
 const sensitive = { test: isBlockedPath }
+const sourceExtRe = new RegExp(`\\.(?:${sourceExtensionPattern})$`, 'i')
+const discoverIntent = /页面|模块|组件|功能|按钮|接口|文件|脚本|逻辑/
+const discoverBlockIntent = /别(?:读|打开|看|访问|检查)|只(?!输出|返回|回答)|仅(?!输出|返回|回答)|不(?!工作|生效|响应|显示|正常|打开|对|能|会|好用|加载|更新)|禁止|假如|敏感|密码文件/
+const pairCountIntent = /这两|两个|两份|这俩|estos dos|ces deux|diese beiden|estes dois|эти два|これら|이 두/
+const pluralFilesIntent = /这些|这几|这两|这俩|estos|ces|diese|estes|эти|これら|이 /
+const quotedCode = /`([^`\n]{2,64})`|"([^"\n]{2,64})"|“([^”\n]{2,64})”/g
+const bareIdentifier = /(?<![\/\\])\b[A-Za-z_$][\w$]{2,63}\b/g
+const simpleIdentifier = /^[A-Za-z_$][\w$]*$/
+const upperLetter = /[A-Z]/
+const lowerCamelIdentifier = /^[a-z][a-z0-9]+$/
+const regexEscapeAll = /[.*+?^${}()|[\]\\]/g
+const escapedImportDir = /(?:^|\/)(?:node_modules|vendor|dist|build|coverage)\//
+const rejectedDiscoveryDir = /(?:^|\/)(?:vendor|node_modules|dist|build|test|tests)\//i
+const leadingDotSeparator = /^\.[\\/]/
+const pathSeparator = /[\\/]/
+const leadingOptionalSlash = /^\.?\//
+const workspaceNameHints = [
+  ['登录|登陆', ['login', 'signin', 'auth']],
+  ['注册', ['register', 'signup']],
+  ['首页', ['home', 'index']],
+  ['支付', ['payment', 'pay', 'checkout']],
+  ['搜索', ['search']],
+  ['购物车', ['cart']],
+  ['导航', ['navbar', 'navigation', 'nav']],
+  ['用户|个人中心', ['user', 'profile']],
+  ['设置', ['setting', 'config', 'preference']],
+  ['订单', ['order']],
+  ['列表', ['list']],
+  ['详情', ['detail']],
+  ['仪表盘|看板', ['dashboard']],
+  ['表单', ['form']],
+  ['弹窗|对话框', ['modal', 'dialog']],
+  ['菜单', ['menu', 'sidebar']],
+  ['商品', ['product', 'goods']],
+  ['文章', ['article', 'post', 'blog']],
+  ['评论', ['comment']],
+  ['上传', ['upload']],
+  ['下载', ['download']],
+  ['通知', ['notification', 'notice']],
+  ['权限', ['permission', 'role']],
+].map(([cn, en]) => {
+  const terms = cn.split('|')
+  const aliases = [...new Set([...terms, ...en])]
+  return {
+    terms,
+    variants: aliases.flatMap(alias => [alias, alias?.[0]?.toUpperCase() + alias.slice(1)]),
+    aliasRe: new RegExp(`(?:${aliases.map(alias => alias.replace(regexEscapeAll, '\\$&')).join('|')})`, 'i'),
+  }
+})
 
 async function inferPaths(tools, event, input) {
   const text = input.trim()
@@ -28,10 +77,10 @@ async function inferPaths(tools, event, input) {
   if (item?.callId !== id || item.result?.isError || item.result?.value?.incomplete) return []
   const names = item.result?.value?.paths
   if (!Array.isArray(names)) return []
-  const paths = names.map(p => p.replace(/^\.[\\/]/, '')).filter(p => !p.startsWith('.') && !/[\\/]/.test(p))
+  const paths = names.map(p => p.replace(leadingDotSeparator, '')).filter(p => !p.startsWith('.') && !pathSeparator.test(p))
   if (!paths.length || paths.length > maxPrefetchFiles || paths.some(p => !filePattern.test(p) || sensitive.test(p))) return []
-  if ((compare || /这两|两个|两份|这俩|estos dos|ces deux|diese beiden|estes dois|эти два|これら|이 두/.test(text)) && paths.length !== 2) return []
-  if (!compare && !directoryOrAllIntent.test(text) && !/这些|这几|这两|这俩|estos|ces|diese|estes|эти|これら|이 /.test(text) && paths.length !== 1) return []
+  if ((compare || pairCountIntent.test(text)) && paths.length !== 2) return []
+  if (!compare && !directoryOrAllIntent.test(text) && !pluralFilesIntent.test(text) && paths.length !== 1) return []
   return paths
 }
 
@@ -48,13 +97,13 @@ export function codeIdentifiers(text) {
     if (identifierStop.has(value.toLowerCase())) return
     out.push(value)
   }
-  for (const match of text.matchAll(/`([^`\n]{2,64})`|"([^"\n]{2,64})"|“([^”\n]{2,64})”/g)) {
+  for (const match of text.matchAll(quotedCode)) {
     const token = (match[1] ?? match[2] ?? match[3] ?? '').trim()
-    if (/^[A-Za-z_$][\w$]*$/.test(token)) add(token)
+    if (simpleIdentifier.test(token)) add(token)
   }
-  for (const match of text.matchAll(/(?<![\/\\])\b[A-Za-z_$][\w$]{2,63}\b/g)) {
+  for (const match of text.matchAll(bareIdentifier)) {
     const token = match[0]
-    if (/[A-Z]/.test(token.slice(1)) || token.includes('_') || token.startsWith('$') || (token.length >= 4 && /^[a-z][a-z0-9]+$/.test(token))) add(token)
+    if (upperLetter.test(token.slice(1)) || token.includes('_') || token.startsWith('$') || (token.length >= 4 && lowerCamelIdentifier.test(token))) add(token)
   }
   return out
 }
@@ -63,14 +112,13 @@ async function discoverIdentifiers(tools, event, text) {
   if (noImplicitRead.test(text) || text.length > maxPromptChars) return []
   const identifiers = codeIdentifiers(text)
   if (!identifiers.length) return []
-  const extRe = new RegExp(`\\.(?:${sourceExtensionPattern})$`, 'i')
   const scores = new Map()
   for (const identifier of identifiers) {
     const id = `flow-${randomUUID()}`
     let response
     try {
       response = await tools.execute({ agent: event.agent, toolStep: event.toolStep, signal: event.signal,
-        calls: [{ id, name: 'grep', arguments: JSON.stringify({ pattern: `\\b${identifier.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b` }) }] })
+        calls: [{ id, name: 'grep', arguments: JSON.stringify({ pattern: `\\b${identifier.replace(regexEscapeAll, '\\$&')}\\b` }) }] })
     } catch { continue }
     const item = response?.results?.[0]
     if (item?.callId !== id || item.result?.isError) continue
@@ -78,7 +126,7 @@ async function discoverIdentifiers(tools, event, text) {
     if (!Array.isArray(matches)) continue
     for (const match of matches.slice(0, 200)) {
       const p = canonical(match?.path)
-      if (!p || !filePattern.test(p) || sensitive.test(p) || !extRe.test(p) || /(?:^|\/)(?:node_modules|vendor|dist|build|coverage)\//i.test(p)) continue
+      if (!p || !filePattern.test(p) || sensitive.test(p) || !sourceExtRe.test(p) || escapedImportDir.test(p)) continue
       scores.set(p, (scores.get(p) ?? 0) + 1)
     }
   }
@@ -94,53 +142,23 @@ async function discoverWorkspace(tools, event, text) {
   if (item?.callId !== id || item.result?.isError || item.result?.value?.incomplete) return []
   const names = item.result?.value?.paths
   if (!Array.isArray(names)) return []
-  const extRe = new RegExp(`\\.(?:${sourceExtensionPattern})$`, 'i')
-  const paths = names.map(p => p.replaceAll('\\', '/').replace(/^\.?\//, ''))
-    .filter(p => !p.startsWith('.') && !p.includes('/') && filePattern.test(p) && extRe.test(p) && !sensitive.test(p))
+  const paths = names.map(p => p.replaceAll('\\', '/').replace(leadingOptionalSlash, ''))
+    .filter(p => !p.startsWith('.') && !p.includes('/') && filePattern.test(p) && sourceExtRe.test(p) && !sensitive.test(p))
   return paths.length >= 1 && paths.length <= 4 ? paths.slice(0, 4) : []
 }
 
 async function discover(tools, event, text) {
-  if (noImplicitRead.test(text) || text.length > maxPromptChars || /别(?:读|打开|看|访问|检查)|只(?!输出|返回|回答)|仅(?!输出|返回|回答)|不(?!工作|生效|响应|显示|正常|打开|对|能|会|好用|加载|更新)|禁止|假如|敏感|密码文件/.test(text) ||
-    !(strongCodeIntent.test(text) || /页面|模块|组件|功能|按钮|接口|文件|脚本|逻辑/.test(text))) return []
-  const names = [
-    ['登录|登陆', ['login', 'signin', 'auth']],
-    ['注册', ['register', 'signup']],
-    ['首页', ['home', 'index']],
-    ['支付', ['payment', 'pay', 'checkout']],
-    ['搜索', ['search']],
-    ['购物车', ['cart']],
-    ['导航', ['navbar', 'navigation', 'nav']],
-    ['用户|个人中心', ['user', 'profile']],
-    ['设置', ['setting', 'config', 'preference']],
-    ['订单', ['order']],
-    ['列表', ['list']],
-    ['详情', ['detail']],
-    ['仪表盘|看板', ['dashboard']],
-    ['表单', ['form']],
-    ['弹窗|对话框', ['modal', 'dialog']],
-    ['菜单', ['menu', 'sidebar']],
-    ['商品', ['product', 'goods']],
-    ['文章', ['article', 'post', 'blog']],
-    ['评论', ['comment']],
-    ['上传', ['upload']],
-    ['下载', ['download']],
-    ['通知', ['notification', 'notice']],
-    ['权限', ['permission', 'role']],
-  ]
-  const matches = names.filter(([cn]) => cn.split('|').some(term => text.includes(term)))
-  if (matches.length !== 1 || !/页面|模块|组件|功能|按钮|接口|文件|脚本|逻辑/.test(text)) return []
-  const [cn, en] = matches[0]
-  const aliases = [...new Set([...cn.split('|'), ...en])]
-  const variants = aliases.flatMap(alias => [alias, alias?.[0]?.toUpperCase() + alias.slice(1)])
+  if (noImplicitRead.test(text) || text.length > maxPromptChars || discoverBlockIntent.test(text) ||
+    !(strongCodeIntent.test(text) || discoverIntent.test(text))) return []
+  const matches = workspaceNameHints.filter(entry => entry.terms.some(term => text.includes(term)))
+  if (matches.length !== 1 || !discoverIntent.test(text)) return []
+  const { variants, aliasRe } = matches[0]
   const id = `flow-${randomUUID()}`
   const listing = await tools.execute({ agent: event.agent, toolStep: event.toolStep, signal: event.signal, calls: [{ id, name: 'glob', arguments: JSON.stringify({ pattern: `**/*{${variants.join(',')}}*.*` }) }] })
   const r = listing?.results?.[0]
   if (r?.callId !== id || r.result?.isError || r.result?.value?.incomplete || !Array.isArray(r.result?.value?.paths) || r.result.value.paths.length > 64) return []
-  const aliasRe = new RegExp(`(?:${aliases.map(a => a.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|')})`, 'i')
-  const extRe = new RegExp(`\\.(?:${sourceExtensionPattern})$`, 'i')
-  const hits = r.result.value.paths.map(canonical).filter(p => filePattern.test(p) && !sensitive.test(p) && !/(?:^|\/)(?:vendor|node_modules|dist|build|test|tests)\//i.test(p) &&
-    extRe.test(p) && aliasRe.test(p.split('/').at(-1) ?? ''))
+  const hits = r.result.value.paths.map(canonical).filter(p => filePattern.test(p) && !sensitive.test(p) && !rejectedDiscoveryDir.test(p) &&
+    sourceExtRe.test(p) && aliasRe.test(p.split('/').at(-1) ?? ''))
   return hits.length === 1 ? hits : []
 }
 

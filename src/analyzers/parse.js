@@ -1,7 +1,9 @@
 import { posix } from 'node:path'
 
+const rootedPath = /^(?:[a-z]:|[/\\])/i
+
 export function safeRelative(path) {
-  if (typeof path !== 'string' || !path || path.length > 4096 || /^(?:[a-z]:|[/\\])/i.test(path)) return
+  if (typeof path !== 'string' || !path || path.length > 4096 || rootedPath.test(path)) return
   const normalized = posix.normalize(path.replaceAll('\\', '/'))
   if (normalized === '.' || normalized === '..' || normalized.startsWith('../')) return
   return normalized

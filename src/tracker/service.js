@@ -7,6 +7,8 @@ import { refreshFileHashes, sessionId } from './files.js'
 import { createActions } from './actions.js'
 import { createRecording } from './recording.js'
 
+const taskSignature = s => JSON.stringify(s.task)
+
 export function tracker(dir = join(homedir(), '.dsh', 'plugin-data', 'dsh-flow')) {
   const sessions = new Map()
   const flushOnly = () => {}
@@ -30,7 +32,14 @@ export function tracker(dir = join(homedir(), '.dsh', 'plugin-data', 'dsh-flow')
         if (immediate) {
           const wasDirty = s.dirty
           await save(s, path, dir)
-          if (wasDirty && !s.saveError) await saveSharedProgress(agent, dir, s).catch(() => {})
+          if (wasDirty && !s.saveError) {
+            // Counter-only flushes leave the shared task snapshot unchanged;
+            // skip the cross-session merge/write unless task state moved.
+            const shared = `${taskSignature(s)}|${s.m.pending}`
+            if (shared !== s.sharedSignature) {
+              await saveSharedProgress(agent, dir, s).then(() => { s.sharedSignature = shared }).catch(() => {})
+            }
+          }
         }
       } else if (!s.timer) {
         s.timer = setTimeout(() => withState(agent, flushOnly, true).catch(() => {}), 180)

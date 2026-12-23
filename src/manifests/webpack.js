@@ -1,5 +1,11 @@
 import { normalizeSource, addEdge } from './common.js'
 
+const sourceKeys = ['nameForCondition', 'identifier', 'name', 'userRequest', 'resolvedModuleId', 'moduleId']
+const moduleIdKeys = ['id', 'identifier', 'name', 'nameForCondition', 'moduleId', 'resolvedModuleId']
+const reasonKeys = ['moduleIdentifier', 'resolvedModuleId', 'moduleId', 'moduleName']
+const issuerKeys = ['issuerName', 'issuer']
+const dynamicReason = /\bimport\s*\(|dynamic|async/i
+
 function collectWebpackModules(stats, out = []) {
   const modules = stats?.modules
   if (Array.isArray(modules)) {
@@ -20,7 +26,7 @@ function collectWebpackModules(stats, out = []) {
 }
 
 function webpackModuleSource(module, root) {
-  for (const key of ['nameForCondition', 'identifier', 'name', 'userRequest', 'resolvedModuleId', 'moduleId']) {
+  for (const key of sourceKeys) {
     const path = normalizeSource(module?.[key], root)
     if (path) return path
   }
@@ -32,34 +38,36 @@ export function parseWebpackStats(json, root, edges) {
   const modules = collectWebpackModules(json)
   if (!modules.length) return false
   const pathById = new Map()
-  const sources = []
+  const located = []
   for (const module of modules) {
     const source = webpackModuleSource(module, root)
     if (!source) continue
-    sources.push(source)
-    for (const key of ['id', 'identifier', 'name', 'nameForCondition', 'moduleId', 'resolvedModuleId']) {
+    located.push({ module, source })
+    for (const key of moduleIdKeys) {
       if (module[key] !== undefined && module[key] !== null) pathById.set(String(module[key]), source)
     }
   }
-  if (!sources.length) return false
+  if (!located.length) return false
   let added = 0
-  for (const module of modules) {
-    const child = webpackModuleSource(module, root)
-    if (!child) continue
+  for (const { module, source: child } of located) {
     const reasons = Array.isArray(module.reasons) ? module.reasons : []
-    const dynamic = reasons.filter(reason => /\bimport\s*\(|dynamic|async/i.test(String(reason?.type ?? '')))
-    const staticReasons = reasons.filter(reason => !dynamic.includes(reason))
-    for (const reason of [...dynamic, ...staticReasons]) {
-      const keys = ['moduleIdentifier', 'resolvedModuleId', 'moduleId', 'moduleName']
-      let parent = null
-      for (const key of keys) {
-        if (reason?.[key] === undefined || reason?.[key] === null) continue
-        parent = pathById.get(String(reason[key])) ?? normalizeSource(reason[key], root) ?? null
-        if (parent) break
-      }
-      if (parent && addEdge(edges, parent, child)) added++
+    const dynamicReasons = [], staticReasons = []
+    for (const reason of reasons) {
+      if (dynamicReason.test(String(reason?.type ?? ''))) dynamicReasons.push(reason)
+      else staticReasons.push(reason)
     }
-    for (const key of ['issuerName', 'issuer']) {
+    for (const group of [dynamicReasons, staticReasons]) {
+      for (const reason of group) {
+        let parent = null
+        for (const key of reasonKeys) {
+          if (reason?.[key] === undefined || reason?.[key] === null) continue
+          parent = pathById.get(String(reason[key])) ?? normalizeSource(reason[key], root) ?? null
+          if (parent) break
+        }
+        if (parent && addEdge(edges, parent, child)) added++
+      }
+    }
+    for (const key of issuerKeys) {
       const parent = normalizeSource(module?.[key], root)
       if (parent && addEdge(edges, parent, child)) added++
     }

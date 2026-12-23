@@ -1,6 +1,7 @@
 import { canonical, memory, pathKey } from '../../engine.js'
 import { batch } from './batch.js'
 import { completeRead } from './completeRead.js'
+import { prepareDelivered } from './cursor-jobs.js'
 import { safeReadPath, textBudget } from './request.js'
 import { MAX_PROGRESSIVE_WORKERS } from './cursor-state.js'
 
@@ -21,7 +22,7 @@ export async function* streamRead(tools, args, exec, journal, binding) {
   const epoch = memory(agent).epoch
   const budget = textBudget(agent)
   const perFile = budget <= 0 ? 0 : Math.min(5000, Math.max(600, Math.floor(budget / files.length)))
-  const ready = [], waiters = []
+  const ready = [], waiters = [], dedupAnchors = new Map()
   let pending = files.length, completed = 0, exhausted = false
   const wake = () => { for (const resolve of waiters.splice(0)) resolve() }
   const enqueue = row => { ready.push(row); completed++; wake() }
@@ -58,7 +59,8 @@ export async function* streamRead(tools, args, exec, journal, binding) {
     while (delivered < files.length) {
       if (signal.aborted) throw signal.reason instanceof Error ? signal.reason : Object.assign(new Error('Aborted'), { name: 'AbortError' })
       if (ready.length) {
-        const result = ready.shift(); delivered++
+        const result = prepareDelivered(agent, ready.shift(), dedupAnchors, args)
+        delivered++
         yield { type: 'item', result, total: files.length, completed, remaining: files.length - delivered }
         continue
       }

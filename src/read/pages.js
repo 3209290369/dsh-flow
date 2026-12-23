@@ -2,10 +2,19 @@ import { encode, pathKey } from '../../engine.js'
 import { containsSecretContent } from '../../sensitive.js'
 import { pagedReads } from './state.js'
 
+const footerStrip = /\n?\((?:Showing lines \d+-\d+ of \d+\. Use offset=\d+ to continue\.|End of file - total \d+ lines)\)\s*$/i
+const pageFooterStrip = /(?:\r?\n)+\((?:Showing lines \d+-\d+ of \d+\. Use offset=\d+ to continue\.|End of file - total \d+ lines)\)\s*$/i
+const numberedText = /(?:^|\n)(\d+): [^\r\n]*/g
+const numberedCapture = /(?:^|\n)(\d+): ([^\r\n]*)/g
+const eofTotalExact = /\(End of file - total (\d+) lines\)\s*$/
+const eofTotalCaseInsensitive = /\(End of file - total (\d+) lines\)\s*$/i
+const trailingNewlines = /(?:\r?\n)+$/
+const lineBreak = /\r?\n/
+
 export function lastDisplayedLine(text) {
-  const body = text.replace(/\n?\((?:Showing lines \d+-\d+ of \d+\. Use offset=\d+ to continue\.|End of file - total \d+ lines)\)\s*$/i, '')
+  const body = text.replace(footerStrip, '')
   let last
-  for (const match of body.matchAll(/(?:^|\n)(\d+): [^\r\n]*/g)) {
+  for (const match of body.matchAll(numberedText)) {
     const line = Number(match[1])
     if (Number.isSafeInteger(line)) last = line
   }
@@ -21,8 +30,8 @@ export function collectCompletePageAnchors(agent, rows, epoch) {
     if (!row.ok || row.redacted || row.omittedPrefix || typeof row.text !== 'string' || containsSecretContent(row.text)) {
       pages.delete(key); continue
     }
-    const body = row.text.replace(/\n?\((?:Showing lines \d+-\d+ of \d+\. Use offset=\d+ to continue\.|End of file - total \d+ lines)\)\s*$/i, '')
-    const numbered = [...body.matchAll(/(?:^|\n)(\d+): ([^\r\n]*)/g)]
+    const body = row.text.replace(footerStrip, '')
+    const numbered = [...body.matchAll(numberedCapture)]
     if (!numbered.length) { pages.delete(key); continue }
     let entry = pages.get(key)
     if (!entry || entry.epoch !== epoch) entry = { path: row.path, epoch, lines: new Map(), total: undefined, bytes: 0 }
@@ -36,7 +45,7 @@ export function collectCompletePageAnchors(agent, rows, epoch) {
       entry = { path: row.path, epoch, lines: new Map(), total: undefined, bytes: 0 }
       if (pageLines[0][0] !== 1) { pages.delete(key); continue }
     }
-    const eofMatch = /\(End of file - total (\d+) lines\)\s*$/.exec(row.text)
+    const eofMatch = eofTotalExact.exec(row.text)
     if (eofMatch) {
       const total = Number(eofMatch[1])
       if (entry.total !== undefined && entry.total !== total) { pages.delete(key); continue }
@@ -69,9 +78,9 @@ export function collectCompletePageAnchors(agent, rows, epoch) {
 // Compare whole numbered lines. Blank separators and the host continuation
 // footer describe the page boundaries and are not part of the file.
 export function numberedPage(text, offset) {
-  const total = /\(End of file - total (\d+) lines\)\s*$/i.exec(text)
-  const body = text.replace(/(?:\r?\n)+\((?:Showing lines \d+-\d+ of \d+\. Use offset=\d+ to continue\.|End of file - total \d+ lines)\)\s*$/i, '')
-  const lines = body.replace(/(?:\r?\n)+$/, '').split(/\r?\n/)
+  const total = eofTotalCaseInsensitive.exec(text)
+  const body = text.replace(pageFooterStrip, '')
+  const lines = body.replace(trailingNewlines, '').split(lineBreak)
   if (!lines.every((line, i) => line.startsWith(`${offset + i}: `))) return
   return { lines, total: total ? Number(total[1]) : undefined }
 }

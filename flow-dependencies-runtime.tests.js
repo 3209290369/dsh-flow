@@ -59,6 +59,7 @@ test('依赖扫描支持静态模板导入、Python 逗号与续行导入、Rust
  assert.deepEqual(py,['pkg/helpers/util.py','pkg/helpers/extra.py','pkg/alpha.py','pkg/beta.py'])
  const rs=scanDependencies('src/lib.rs','use crate::core::{Parser, util};\nuse super::super::top::Thing;\nuse self::inner::run;')
  assert.deepEqual(new Set(rs),new Set(['src/core','src/core/util','src/top','src/inner/run']))
+ assert.deepEqual(scanDependencies('src/a.js','export function run(a) {\n  return a + 1\n}'),[])
 })
 test('结构索引覆盖生成器、impl、Go struct、Ruby end 块',()=>{
  const js=sections('class A {\n  *gen() {\n    yield 1\n  }\n  async run() {\n    return 2\n  }\n}\nasync function* flow() {\n  yield 3\n}')
@@ -69,6 +70,19 @@ test('结构索引覆盖生成器、impl、Go struct、Ruby end 块',()=>{
  assert.deepEqual(gs.filter(x=>x.kind!=='paragraph').map(x=>[x.kind,x.name]).slice(0,2),[['class','Box'],['function','Get']])
  const rs=sections('impl Foo {\n  fn new() -> Self {\n    Foo {}\n  }\n}\n\nfn free() {\n}')
  assert.deepEqual(rs.filter(x=>x.kind!=='paragraph').map(x=>[x.kind,x.name]),[['class','Foo'],['function','new'],['function','free']])
+})
+test('结构索引声明前置过滤覆盖箭头函数、修饰符与构造函数写法',()=>{
+ const names=text=>sections(text).filter(x=>x.kind!=='paragraph').map(x=>x.name)
+ const cases=[
+  ['export const parse = (x) => {\n  return x\n}','parse'],
+  ['export default class Box {\n  get() {\n    return 1\n  }\n}','Box,get'],
+  ['interface Api {\n  run(): void\n}','Api'],
+  ['pub(crate) unsafe fn run() {\n}','run'],
+  ['suspend fun fetch() {\n}','fetch'],
+  ['class Widget {\n  Widget() {\n  }\n}','Widget,Widget']
+ ]
+ for(const [text,expected] of cases) assert.equal(names(text).join(','),expected,text)
+ assert.deepEqual(names('const plain = 1\nreturn plain'),[])
 })
 test('英文 line 与 L 行号同样触发聚焦读取',async()=>{
  for(const text of ['检查 a.js line 120','检查 a.js L120']){
@@ -93,18 +107,32 @@ test('验证识别 Maven、dotnet、RSpec、Mocha、PHPUnit 输出并优先报�
 test('覆盖率解析支持 Go coverprofile、Cobertura 方法函数覆盖与 ANSI 文本表',()=>{
  const go=['mode: set','example.com/app/calc.go:10.20,12.5 2 1','example.com/app/calc.go:14.2,16.3 4 0','example.com/app/other.go:1.1,2.2 1 1'].join('\n')
  assert.deepEqual(parseCoverage(go,['calc.go']),[{file:'calc.go',linePercent:33.33,branchPercent:null,functionPercent:null,format:'go-cover'}])
+ const ambiguous=['mode: set','example.com/app/a/calc.go:1.1,2.2 1 1','example.com/app/b/calc.go:1.1,2.2 1 0'].join('\n')
+ assert.deepEqual(parseCoverage(ambiguous,['calc.go']),[])
+ assert.deepEqual(parseCoverage(ambiguous,['a/calc.go','b/calc.go']),[
+   {file:'a/calc.go',linePercent:100,branchPercent:null,functionPercent:null,format:'go-cover'},
+   {file:'b/calc.go',linePercent:0,branchPercent:null,functionPercent:null,format:'go-cover'}
+ ])
  const xml='<coverage><packages><package><classes><class name="calc" filename="src/calc.go" line-rate="0.8" branch-rate="0.5"><methods><method name="A" line-rate="1"/><method name="B" line-rate="0"/></methods></class></classes></package></packages></coverage>'
  assert.deepEqual(parseCoverage(xml,['src/calc.go']),[{file:'src/calc.go',linePercent:80,branchPercent:50,functionPercent:50,format:'cobertura'}])
+ const multi='<classes><class filename="src/a.js" line-rate="1"><methods><method line-rate="1"/><method line-rate="1"/></methods></class><class filename="src/b.js" line-rate="0.5"><methods><method line-rate="0"/></methods></class></classes>'
+ assert.deepEqual(parseCoverage(multi,['src/a.js','src/b.js']),[
+   {file:'src/a.js',linePercent:100,branchPercent:null,functionPercent:100,format:'cobertura'},
+   {file:'src/b.js',linePercent:50,branchPercent:null,functionPercent:0,format:'cobertura'}
+ ])
  const table='File | % Stmts | % Branch | % Funcs | % Lines |\n\x1b[2m-----------------|---------|----------|---------|---------|\x1b[0m\n\x1b[32m src/calc.js \x1b[39m |      80 |       50 |     100 |      90 |'
  assert.deepEqual(parseCoverage(table,['src/calc.js']),[{file:'src/calc.js',linePercent:90,branchPercent:50,functionPercent:100,format:'istanbul-text'}])
 })
 test('回合结束为 Go 修改匹配并运行定向测试',async t=>{
- const {agent,tool,step,j}=fixture(t),text='修改 pkg/a.go 并运行测试',calls=[];agent.steer=()=>{}
+ const {agent,tool,step,j,stats}=fixture(t),text='修改 pkg/a.go 并运行测试',calls=[];agent.steer=()=>{}
  await step(1,text);const turn=startTurn(text,j.binding(agent),1);await tool('edit',{file_path:'pkg/a.go'})
  const tools={async execute({calls:[c]}){calls.push(c);return {results:[{callId:c.id,result:c.name==='glob'?{value:{paths:['pkg/a_test.go']}}:{value:{exitCode:0},content:[{type:'text',text:'ok  example/pkg  0.01s'}]}}]}}}
  await review(tools,j,{agent,turn:1},turn)
  assert.equal(calls.length,2)
  assert.equal(JSON.parse(calls[1].arguments).command,'go test ./pkg')
+ const state=await stats()
+ assert.equal(state.pending,0)
+ assert.ok(state.task.evidence.some(row=>row.file==='pkg/a.go'))
 })
 test('插件加载显式校验 Node.js 版本与 RegExp.escape',async()=>{
  const { assertNodeVersion }=await import('./runtime.js')
