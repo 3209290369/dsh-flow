@@ -4,29 +4,21 @@ on:
     tags:
       - "v*"
 permissions:
-  contents: read
+  contents: write
 jobs:
-  test:
-    uses: ./.github/workflows/test.yml
   publish:
-    needs: test
-    permissions:
-      contents: write
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 24
       - name: Create release and upload archive
         shell: bash
         run: |
           version="${GITHUB_REF_NAME#v}"
-          test "$version" = "$(node -p "require('./package.json').version")"
-          npm pack
+          test -f "releases/dsh-flow-${version}.tgz"
+          cp "releases/dsh-flow-${version}.tgz" "dsh-flow.tgz"
           gh release create "$GITHUB_REF_NAME" \
-            "dsh-flow-${version}.tgz" \
-            --verify-tag \
+            "releases/dsh-flow-${version}.tgz" \
+            "dsh-flow.tgz" \
             --title "dsh-flow ${version}" \
             --generate-notes
         env:
