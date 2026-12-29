@@ -12,13 +12,16 @@ import { canonical } from './src/engine/paths.js'
 export const digest = text => createHash('sha256').update(text).digest('hex')
 export const initial = () => ({ calls:0, failures:0, repeats:0, retries:0, reads:0, groupedReads:0,
   readGroups:0, edits:0, reminders:0, checks:0, failedChecks:0, compressions:0,
-  prefetchTurns:0,prefetchFiles:0,prefetchRereads:0,prefetchUnobserved:0,modelSteps:0,modelTokens:0,reviewRuns:0,autoTests:0,
+  prefetchTurns:0,prefetchFiles:0,prefetchRereads:0,prefetchSupplements:0,prefetchTouched:0,prefetchUnobserved:0,modelSteps:0,modelTokens:0,reviewRuns:0,autoTests:0,
   prefetched:0,predictions:0,predictionRereads:0,merged:0,stalls:0,
   charsRemoved:0, batchRetries:0, skippedReads:0, batches:0, batchFailures:0, pending:0,
   tokensRemoved:0, batchTokensRemoved:0, tokenMeasured:0,
   providerInputTokens:0, providerOutputTokens:0, providerCacheReadTokens:0, providerCacheWriteTokens:0,
   meteredContextTokens:0, meteredProviderTurns:0,
-  unknownChecks:0, timedCalls:0, toolMs:0, batchMs:0, batchReads:0, reused:0, batchCharsRemoved:0 })
+  unknownChecks:0, timedCalls:0, toolMs:0, batchMs:0, batchReads:0, reused:0, batchCharsRemoved:0,
+  preStepMs:0, preStepSamples:0, preStepAnchorMs:0, preStepStepMs:0, preStepLearnMs:0, preStepPrefetchMs:0, preStepContinuationMs:0,
+  prefetchDiscoveryMs:0, prefetchReadMs:0, prefetchExpandMs:0,
+  prefetchSkipNoIntent:0, prefetchSkipNoPaths:0, prefetchSkipBudget:0, prefetchSkipAborted:0, prefetchSkipStale:0, prefetchSkipError:0, prefetchSkipEmpty:0 })
 const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i
 const messageIdPattern = /^[a-z0-9-]{1,80}$/i
 const hex64 = /^[a-f0-9]{64}$/

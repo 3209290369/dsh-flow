@@ -1,4 +1,5 @@
 import { parseCoverage } from '../../coverage.js'
+import { createHash } from 'node:crypto'
 import { checkText, failedResult, markChecked, markConfiguredCheck, verification } from '../../test-verification.js'
 import { archive, activate, digest, emptyState, safeFile, taskKey } from '../../checkpoint-store.js'
 import { loadNote } from '../../progress-store.js'
@@ -6,7 +7,7 @@ import { contextMessage } from '../../context-message.js'
 import { deriveTaskBrief, deriveTaskConstraints } from '../../task-brief.js'
 import { asArray } from '../../guards.js'
 import { canonical } from '../engine/paths.js'
-import { captureFileHashes } from './files.js'
+import { captureFileHashes, sessionId } from './files.js'
 import { continues, followUp, mode, targetIndex, userText } from './matching.js'
 import { checklist } from './checklist.js'
 import { summary } from './summary.js'
@@ -20,12 +21,51 @@ const errorCodePattern = /^[A-Z_0-9]{1,20}$/
 const doneToolPattern = /^[\w.-]{1,64}$/
 const patchHeader = /^\*\*\* (?:Add File|Delete File|Update File|Move to): (.+)$/gm
 
-export function createRecording({ dir, withState }) {
+function resultSignature(operation, failed, content) {
+  const hash = createHash('sha256')
+  hash.update(operation)
+  hash.update(failed ? '|1|' : '|0|')
+  if (typeof content === 'string') {
+    hash.update('s|')
+    hash.update(content)
+  } else if (Array.isArray(content)) {
+    hash.update(`a|${content.length}|`)
+    for (const part of content) {
+      if (part && typeof part === 'object' && !Array.isArray(part) && part.type === 'text' && typeof part.text === 'string' && Object.keys(part).length === 2) {
+        hash.update(`t${part.text.length}|`)
+        hash.update(part.text)
+      } else {
+        hash.update('j|')
+        hash.update(JSON.stringify(part) ?? 'undefined')
+        hash.update('|')
+      }
+    }
+  } else if (content === undefined) {
+    hash.update('u|')
+  } else {
+    hash.update('j|')
+    hash.update(JSON.stringify(content) ?? 'undefined')
+  }
+  return hash.digest('hex')
+}
+
+export function createRecording({ dir, withState, sessions }) {
   return {
     step(event, decision, resetFocus) {
+      const messages = Array.isArray(decision.messages) ? decision.messages : []
+      const hasUserMessage = messages.some(x => userText(x))
+      if (!hasUserMessage) {
+        // Tool-only steps have no task transition to record; avoid queuing behind
+        // pending checkpoint I/O when the loaded state has no file hashes to refresh.
+        const s = sessions?.get?.(sessionId(event.agent))
+        if (s?.loaded && !(s.task.hashes?.length)) {
+          s.stepReads = 0
+          return Promise.resolve(decision)
+        }
+      }
       return withState(event.agent, async s => {
         s.stepReads = 0
-        const msg = decision.messages.findLast(x => userText(x))
+        const msg = messages.findLast(x => userText(x))
         const input = userText(msg)
         const index = input ? targetIndex(input, s) : -1
         if (index >= 0) {
@@ -61,7 +101,7 @@ export function createRecording({ dir, withState }) {
           ? `已恢复历史任务进度${hasNote ? '与备注' : ''}`
           : '已注入任务进度摘要'
         return { ...decision, messages: [...decision.messages, contextMessage(text, summaryLine)] }
-      }, decision.messages.some(x => userText(x)), true)
+      }, hasUserMessage, true)
     },
     record(exec, result, canHint, removed, elapsed, reused = false, binding, hit = false, tokensRemoved = 0, tokenMeasurement = '') {
       const name = exec.name
@@ -117,7 +157,7 @@ export function createRecording({ dir, withState }) {
           }
           const query = queryTools.has(name)
           s.queries = query && !failed ? (s.queries || 0) + 1 : 0
-          const key = digest(JSON.stringify([operation, failed, result?.content]))
+          const key = resultSignature(operation, failed, result?.content)
           s.streak = s.key === key ? s.streak + 1 : 1
           s.key = key
           if (failed || check === 'failed') {
@@ -224,7 +264,7 @@ export function createRecording({ dir, withState }) {
           } else s.window = []
           if (s.queries === 8) return '已连续查询八次。对照验收条件，只补齐仍缺的证据。'
         }
-      }, edit || !!check || failed || name === 'flow_read' || name === 'compress')
+      }, edit || !!check || failed || name === 'compress')
     }
   }
 }

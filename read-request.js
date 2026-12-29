@@ -9,7 +9,8 @@ const anyAction=new RegExp(actionVerbs,'iu')
 const explicitPathToken=/(?:[`"“「]([^`"”」\r\n]{1,300}?)[`"”」])|((?<![\p{L}\p{N}_.-])(?:\.{0,2}[\\/])?[\p{L}\p{N}_-]+(?:\.[A-Za-z0-9_-]+)*(?:[\\/][\p{L}\p{N}_.-]+)*\.[A-Za-z0-9]{1,12})(?=$|[\s,，、。！？:：;；?!、)）\]】」』]|和|与|及|这|那|里|中|时|有)/giu
 const leadingDotSlash=/^\.\//
 const drivePrefix=/^[a-z]:/i
-const negatedEdit=/(?:不要|无需|不用|禁止|不许|请勿|别|no|not|don't|ne pas|nicht|não|не)\s*(?:修改|改动|编辑|写入|删除|modify|edit|write|delete|modificar|editar|eliminar|modifier|supprimer|ändern|löschen|bearbeiten|apagar|измен\w*|удал\w*|редакт\w*|変更|削除|編集|수정|삭제|편집)(?=$|[，。！,\s])/giu
+const negatedEdit=/(?:不要|无需|不用|禁止|不许|请勿|别|no|not|don't|ne pas|nicht|não|не)\s*(?:修改|改动|编辑|写入|删除|modify|edit|write|delete|modificar|editar|eliminar|modifier|supprimer|ändern|löschen|bearbeiten|apagar|измен\w*|удал\w*|редакт\w*|変更|削除|編集|수정|삭제|편집)(?:[^\s，。！？,;:：]{0,12}?(?:文件内容|任何文件|文件|代码|源码|内容))?(?=$|[，。！,\s])/giu
+export function stripNegatedEdits(text){return typeof text==='string'?text.replace(negatedEdit,''):''}
 const howWorksSuffix=/(\.[a-z0-9]+\s*)如何(?=工作|运行|实现)/giu
 const readBlockedIntent=/只(?:列|看|讨论|解释)文件名|不准|莫读|禁止访问|别看|不允许|不要读取/
 const legacyPrefix=/^速读[ \t]+([^\r\n]+)\r?\n(?=\s*\S)/u
@@ -50,7 +51,7 @@ function collectExplicitPaths(text,fromIndex){
 export function requestedFiles(input) {
   if (typeof input !== 'string') return []
   const text = input.trim()
-  const intent=text.replace(negatedEdit,'').replace(howWorksSuffix,'$1')
+  const intent=stripNegatedEdits(text).replace(howWorksSuffix,'$1')
   if (skipReadingIntent.test(intent) || noReadExtraIntent.test(intent) || readBlockedIntent.test(text)) return []
   const legacy = legacyPrefix.exec(text)
   if (legacy) {

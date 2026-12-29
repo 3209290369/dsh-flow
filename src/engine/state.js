@@ -50,19 +50,29 @@ export function begin(agent, step, user) {
   if (user) {
     s.misses = s.predicted.size ? (s.misses || 0) + 1 : s.misses || 0
     interrupt(agent)
-    s.offered = undefined; s.rereads = undefined
+    s.offered = undefined; s.rereads = undefined; s.supplements = undefined; s.touched = undefined; s.offeredInfo = undefined
   }
   // Host step counters can restart at 1 on a new user turn. Keep a monotonic
   // session sequence so anchors from earlier turns remain addressable.
   s.step = Math.max(Number.isSafeInteger(step) ? step : 0, s.step + 1)
 }
 
-export function observe(agent, path, text, explicit = true) {
+export function observe(agent, path, text, explicit = true, offset = undefined) {
   if (!agent || typeof path !== 'string' || !path) return false
   if (typeof text !== 'string') text = ''
   const s = memory(agent), p = canonical(path)
   const hit = explicit && s.predicted.delete(p)
-  if (explicit && s.offered?.has(p)) s.rereads.add(p)
+  if (explicit && s.offered?.has(p)) {
+    s.rereads ??= new Set()
+    const info = s.offeredInfo?.get(p)
+    const fromLine = Number(offset)
+    if (info?.nextLine && Number.isFinite(fromLine) && fromLine >= info.nextLine) {
+      if (!s.rereads.has(p)) (s.supplements ??= new Set()).add(p)
+    } else {
+      s.rereads.add(p)
+      s.supplements?.delete(p)
+    }
+  }
   if (hit) s.misses = 0
   if (explicit && s.previous && s.previous !== p) {
     const learned = projectCounts(agent)

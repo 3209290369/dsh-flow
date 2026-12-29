@@ -10,13 +10,19 @@ const MAX_CONTEXTS=8
 const lineBreak=/\r?\n/
 let continuationSeq=0
 let seenCursorsByAgent=new WeakMap()
+let continuationCache=new WeakMap()
 
 function parseLastObject(text){
-  try{
-    const whole=JSON.parse(text)
-    if(whole&&typeof whole==='object')return whole
-  }catch{}
-  const lines=String(text).split(lineBreak)
+  const source=String(text)
+  const trimmed=source.trim()
+  if(trimmed){
+    try{
+      const whole=JSON.parse(trimmed)
+      if(whole&&typeof whole==='object')return whole
+    }catch{}
+  }
+  if(!source.includes('\n'))return undefined
+  const lines=source.split(lineBreak)
   for(let i=lines.length-1;i>=0;i--){
     const line=lines[i].trim()
     if(!line.startsWith('{')||!line.endsWith('}'))continue
@@ -38,7 +44,11 @@ function messageText(message){
 
 function continuationFromMessage(message){
   if(message?.isError)return undefined
-  const data=parseLastObject(messageText(message))
+  const text=messageText(message)
+  // Continuation payloads always name the flow_read_next tool; skip JSON parsing
+  // for the far more common read/grep/shell results.
+  if(!text.includes('flow_read_next'))return undefined
+  const data=parseLastObject(text)
   const next=data?.continuation
   return next&&next.tool==='flow_read_next'&&typeof next.arguments?.cursor==='string'?next:undefined
 }
@@ -46,6 +56,12 @@ function continuationFromMessage(message){
 /** Continuations emitted by tool results in the most recent active-turn step. */
 export function continuationCursors(agent){
   const events=agent?.session?.snapshotEvents?.()??[]
+  const cacheable=agent&&(typeof agent==='object'||typeof agent==='function')
+  const last=events[events.length-1]
+  if(cacheable){
+    const cached=continuationCache.get(agent)
+    if(cached&&cached.length===events.length&&cached.last===last)return cached.result
+  }
   let turnStart=-1,turnEnd=-1
   for(let i=events.length-1;i>=0;i--){
     const type=events[i]?.type
@@ -54,7 +70,10 @@ export function continuationCursors(agent){
     if(turnStart>=0&&turnEnd>=0)break
   }
   // No active turn (a fresh user turn is about to start): nothing to continue.
-  if(turnStart<0||(turnEnd>=0&&turnEnd>turnStart))return []
+  if(turnStart<0||(turnEnd>=0&&turnEnd>turnStart)){
+    if(cacheable)continuationCache.set(agent,{length:events.length,last,result:[]})
+    return []
+  }
   let stepStart=turnStart
   for(let i=events.length-1;i>=turnStart;i--){if(events[i]?.type==='step/start'){stepStart=i;break}}
   const out=[]
@@ -65,6 +84,7 @@ export function continuationCursors(agent){
     const next=continuationFromMessage(message)
     if(next)out.push(next)
   }
+  if(cacheable)continuationCache.set(agent,{length:events.length,last,result:out})
   return out
 }
 
@@ -194,6 +214,7 @@ export function releaseModelConcurrency(){
   modelState={active:0,queue:[]}
   continuationSeq=0
   seenCursorsByAgent=new WeakMap()
+  continuationCache=new WeakMap()
 }
 
 /** Register live model-call limiting; returns a disposer (for tests). */

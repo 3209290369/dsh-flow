@@ -42,7 +42,7 @@ export function tracker(dir = join(homedir(), '.dsh', 'plugin-data', 'dsh-flow')
           }
         }
       } else if (!s.timer) {
-        s.timer = setTimeout(() => withState(agent, flushOnly, true).catch(() => {}), 180)
+        s.timer = setTimeout(() => withState(agent, flushOnly, true).catch(() => {}), 1000)
       }
       return result
     }

@@ -1,5 +1,5 @@
-import { stat } from 'node:fs/promises'
-import { join, relative, resolve, sep } from 'node:path'
+import { readdir, stat } from 'node:fs/promises'
+import { basename, dirname, join, relative, resolve, sep } from 'node:path'
 import { manifestLimit } from './common.js'
 
 const envSeparators = /[;,]/ 
@@ -53,13 +53,54 @@ export async function candidateFiles(root) {
     }
   }
   const files = []
-  for (const path of known) {
+  const inspect = async path => {
     try {
       const info = await stat(path)
-      if (!info.isFile() || info.size <= 0 || info.size > manifestLimit) continue
+      if (!info.isFile() || info.size <= 0 || info.size > manifestLimit) return
       files.push({ path, size: info.size, mtimeMs: info.mtimeMs })
     } catch { /* Missing manifest is normal. */ }
   }
+  const foldCase = process.platform === 'win32' || process.platform === 'darwin'
+  const normalizeName = name => foldCase ? name.toLowerCase() : name
+  const readNames = async dir => new Set((await readdir(dir)).map(normalizeName))
+  let rootNames
+  try {
+    rootNames = await readNames(rootAbs)
+  } catch (error) {
+    if (error?.code === 'ENOENT' || error?.code === 'ENOTDIR') return []
+    await Promise.all([...known].map(inspect))
+    files.sort((a, b) => a.path.localeCompare(b.path))
+    return files
+  }
+  const listings = new Map([[rootAbs, rootNames]])
+  const byDir = new Map()
+  for (const path of known) {
+    const top = relative(rootAbs, path).split(pathSeparators)[0]
+    if (!rootNames.has(normalizeName(top))) continue
+    const dir = dirname(path)
+    let group = byDir.get(dir)
+    if (!group) byDir.set(dir, group = [])
+    group.push(path)
+  }
+  await Promise.all([...byDir].map(async ([dir, paths]) => {
+    if (paths.length < 2) {
+      await Promise.all(paths.map(inspect))
+      return
+    }
+    let names = listings.get(dir)
+    if (!names) {
+      try {
+        names = await readNames(dir)
+        listings.set(dir, names)
+      } catch (error) {
+        if (error?.code !== 'ENOENT' && error?.code !== 'ENOTDIR') await Promise.all(paths.map(inspect))
+        return
+      }
+    }
+    await Promise.all(paths.map(path => {
+      if (names.has(normalizeName(basename(path)))) return inspect(path)
+    }))
+  }))
   files.sort((a, b) => a.path.localeCompare(b.path))
   return files
 }

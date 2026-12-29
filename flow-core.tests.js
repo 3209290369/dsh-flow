@@ -462,8 +462,8 @@ test('安装辅助脚本使用显式指定的 DSH profile 并复制验证文档�
     assert.equal(realpathSync(join(profile,'node_modules','dsh-flow')),realpathSync(join(profile,'vendor','dsh-flow')))
     assert.ok(readFileSync(join(profile,'vendor','dsh-flow','engine.js'),'utf8').includes("export { canonical, pathKey } from './src/engine/paths.js'"))
     assert.ok(existsSync(join(profile,'vendor','dsh-flow','src','engine','paths.js')))
-    assert.ok(readFileSync(join(profile,'vendor','dsh-flow','verification-3.4.5.md'),'utf8').length>0)
-    assert.equal(JSON.parse(readFileSync(join(profile,'vendor','dsh-flow','package.json'),'utf8')).version,'3.4.5')
+    assert.ok(readFileSync(join(profile,'vendor','dsh-flow','verification-3.4.6.md'),'utf8').length>0)
+    assert.equal(JSON.parse(readFileSync(join(profile,'vendor','dsh-flow','package.json'),'utf8')).version,'3.4.6')
     assert.ok(readFileSync(join(profile,'vendor','dsh-flow','plan-eval.mjs'),'utf8').includes('evaluatePlanCases'))
     assert.equal(existsSync(join(profile,'vendor','dsh-flow','runtime-trace','python','__pycache__')),false)
     assert.equal(existsSync(join(profile,'vendor','dsh-flow','host-patch')),false)
@@ -476,7 +476,7 @@ test('安装辅助脚本使用显式指定的 DSH profile 并复制验证文档�
   }finally{rmSync(profile,{recursive:true,force:true})}
 })
 
-test('重试限于暂时性错误，拒绝不重试，保留文件顺序与会话限制', async () => {
+test('重试限于暂时性错误，超时与拒绝不重试，保留文件顺序与会话限制', async () => {
   const seen = []
   const exec = {agent:{},toolStep:{},signal:new AbortController().signal}
   const tools = {async execute(input) {
@@ -485,14 +485,14 @@ test('重试限于暂时性错误，拒绝不重试，保留文件顺序与会�
     assert.equal(input.signal,exec.signal)
     return {results:input.calls.map(call=>{
       const file = JSON.parse(call.arguments).file_path
-      const code = file==='a' && !seen.includes(file) ? 'EBUSY' : file==='b' ? 'EACCES' : null
+      const code = file==='a' && !seen.includes(file) ? 'EBUSY' : file==='b' ? 'EACCES' : file==='d' ? 'ETIMEDOUT' : null
       seen.push(file)
       return {callId:call.id,result:{isError:!!code,error:{info:{code}},content:[{type:'text',text:code||file}]}}
     })}
   }}
-  const report = JSON.parse(await batch(tools,{paths:['a','b','a','c']},exec))
-  assert.deepEqual(seen,['a','b','c','a'])
-  assert.deepEqual(report.results.map(x=>x.text),['a','EACCES','c'])
+  const report = JSON.parse(await batch(tools,{paths:['a','b','a','c','d']},exec))
+  assert.deepEqual(seen,['a','b','c','d','a'])
+  assert.deepEqual(report.results.map(x=>x.text),['a','EACCES','c','ETIMEDOUT'])
   assert.equal(report.retries,1)
 })
 test('取消后不派发读取',async()=>{

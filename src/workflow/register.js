@@ -123,7 +123,7 @@ export function registerWorkflow(ctx, journal) {
         ? await startProgressive(ctx.tools, options, exec, journal, binding)
         : complete !== false && options.paths?.length === 1 && options.offset === undefined && options.limit === undefined
         ? await readWithDependencies(options, exec, true) : await readWithDependencies(options, exec)
-      if (!options.progressive) await journal?.batch(exec.agent, JSON.parse(text), binding).catch(() => {})
+      if (!options.progressive) journal?.batch(exec.agent, JSON.parse(text), binding).catch(() => {})
       return text
     }
   })

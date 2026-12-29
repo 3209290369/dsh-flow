@@ -113,13 +113,17 @@ export function createActions({ dir, sessions, withState, flushOnly }) {
       return JSON.stringify(checklist(agent, s))
     }, true),
     measure: (agent, metrics) => withState(agent, s => {
-      if (!s.lastSaved && !s.dirty) return
-      if (!isRecord(metrics)) return
+      if (!s.lastSaved && !s.dirty) return false
+      if (!isRecord(metrics)) return false
       let changed = false
-      for (const k of ['prefetchTurns', 'prefetchFiles', 'prefetchRereads', 'prefetchUnobserved', 'modelSteps', 'modelTokens',
+      for (const k of ['prefetchTurns', 'prefetchFiles', 'prefetchRereads', 'prefetchSupplements', 'prefetchTouched', 'prefetchUnobserved', 'modelSteps', 'modelTokens',
         'providerInputTokens', 'providerOutputTokens', 'providerCacheReadTokens', 'providerCacheWriteTokens',
-        'meteredContextTokens', 'meteredProviderTurns']) if (Number.isSafeInteger(metrics[k]) && metrics[k] > 0) { s.m[k] += metrics[k]; changed = true }
+        'meteredContextTokens', 'meteredProviderTurns', 'preStepMs', 'preStepSamples', 'preStepAnchorMs', 'preStepStepMs',
+        'preStepLearnMs', 'preStepPrefetchMs', 'preStepContinuationMs', 'prefetchDiscoveryMs', 'prefetchReadMs', 'prefetchExpandMs',
+        'prefetchSkipNoIntent', 'prefetchSkipNoPaths', 'prefetchSkipBudget', 'prefetchSkipAborted', 'prefetchSkipStale',
+        'prefetchSkipError', 'prefetchSkipEmpty']) if (Number.isSafeInteger(metrics[k]) && metrics[k] > 0) { s.m[k] += metrics[k]; changed = true }
       if (changed) s.dirty = true
+      return changed
     }, true),
     coverage: (agent, text) => withState(agent, async s => {
       const t = s.task, plain = String(text ?? '').replace(/^\d+:\s?/gm, '')
@@ -182,6 +186,6 @@ export function createActions({ dir, sessions, withState, flushOnly }) {
       m.batchFailures += results.filter(x => !x.ok && !x.sensitive).length
       if (results.some(x => x.ok)) s.task.done = [...s.task.done.filter(x => x !== 'batch_read'), 'batch_read'].slice(-6)
       s.dirty = true
-    }, true),
+    }, false),
   }
 }

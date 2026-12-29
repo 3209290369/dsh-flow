@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync, readdirSync } from 'node:fs'
+import { mkdtempSync, rmSync, readdirSync, writeFileSync, mkdirSync } from 'node:fs'
 import { batch, prefetch, requestedFiles, completeRead, registerWorkflow, resetReadCursors, flowReadStream, startProgressive, nextProgressive, streamRead } from './workflow.js'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -11,6 +11,7 @@ import { isBlockedPath, containsSecretContent, sanitizeContent } from './sensiti
 import { begin, encode, observe, predict, invalidate, memory, allocate, sections } from './engine.js'
 import { schedule } from './adaptive.js'
 import { fixture, mockRead, contextText, ask, end, source } from './flow-test-helpers.js'
+import { discoverIdentifiers, discoverWorkspace } from './src/workflow/discovery.js'
 
 test('显式 limit 的完整同文结果仍执行全局去重',async()=>{
  const text=`1: ${'same content '.repeat(24)}\n(End of file - total 1 lines)`
@@ -246,7 +247,9 @@ test('完整读取跨页仍脱敏私钥块',async()=>{
 })
 
 test('只禁止写入仍可读，禁止读取优先',()=>{
-  for(const s of ['读取 a.py，不要修改','分析 a.py 如何工作'])assert.deepEqual(requestedFiles(s),['a.py'])
+  for(const s of ['读取 a.py，不要修改','读取 a.py，不要修改文件。','读取 a.py，不要修改文件内容','分析 a.py 如何工作'])assert.deepEqual(requestedFiles(s),['a.py'])
+  assert.deepEqual(requestedFiles('读一下 a.py 和 b.py，分别概括作用，不要修改文件。'),['a.py','b.py'])
+  assert.deepEqual(requestedFiles('读一下 math.js 和 math.test.js，修复 add 函数的 bug 并运行测试，不要修改测试文件。'),['math.js','math.test.js'])
   for(const s of ['读取 a.py，不要修改，不要读','读取 a.py，禁止访问','分析 a.py，别看内容'])assert.deepEqual(requestedFiles(s),[])
 })
 test('等价路径合并，空余额度优先给大文件',async()=>{
@@ -428,6 +431,14 @@ test('小型根目录项目按问题意图自动预取根源码文件',async()=>
   }}
   await prefetch(tools,...ask({},'这个项目为什么测试失败'))
   assert.deepEqual(reads,['math.js','calc.js','calc.test.js'])
+})
+test('泛化项目介绍不触发隐式工作区扫描',async()=>{
+  let calls=0
+  const tools={async execute(){calls++;return {results:[]}}}
+  const agent={}
+  await prefetch(tools,...ask(agent,'这个仓库是做什么的？用三句话说明，不要修改文件。'))
+  assert.equal(calls,0)
+  assert.equal(memory(agent).prefetchSkips.prefetchSkipNoIntent,1)
 })
 test('无路径修复任务只预取唯一匹配，歧义和否定都跳过',async()=>{
   for(const paths of [['src/LoginPage.tsx'],['admin/login.js','shop/login.js']]){
@@ -931,4 +942,235 @@ test('Ruby 无括号关键字参数和命名空间按 end 收尾',()=>{
 test('Python 注释和 CRLF 不影响缩进，纯文档字符串也属于函数体',()=>{
  const code='class Box:  # docs\r\n    def run(self):  # docs\r\n        """first\r\nnot_a_declaration\r\n        """\r\n    def next(self): return 1\r\nother = 1'
  assert.deepEqual(sections(code).filter(x=>x.kind!=='paragraph').map(x=>[x.name,x.end]),[['Box',5],['run',4],['next',5]])
+})
+
+test('预取成功时记录分段计时且不增加跳过计数',async t=>{
+ const {agent,h,step,tool,stats}=fixture(t)
+ await step(1,'处理数据')
+ memory(agent).prefetchSkips={}
+ await prefetch(mockRead(()=>source),...ask(agent,'读取 a.js'))
+ const timings=memory(agent).timings
+ assert.equal(typeof timings.prefetchDiscoveryMs,'number')
+ assert.equal(typeof timings.prefetchReadMs,'number')
+ assert.equal(typeof timings.prefetchExpandMs,'number')
+ await tool('read',{file_path:'b.txt'})
+ await h['agent/turn-stopping']({agent,turn:1})
+ const m=await stats()
+ assert.ok(m.prefetchFiles>=1)
+ assert.ok(m.prefetchReadMs>=1)
+ assert.ok(m.prefetchExpandMs>=1)
+ assert.equal(m.prefetchSkipNoPaths,0)
+ assert.equal(m.prefetchSkipNoIntent,0)
+})
+
+test('多标识符发现合并为一次批量 grep 并按 callId 归并得分',async()=>{
+ const seen=[]
+ const tools={async execute(input){
+  seen.push(input.calls.map(call=>JSON.parse(call.arguments).pattern))
+  return {results:[...input.calls].reverse().map((call,index)=>({callId:call.id,result:{value:{matches:[{path:`src/m${2-index}.js`},{path:'src/shared.js'}]}}}))}
+ }}
+ const paths=await discoverIdentifiers(tools,{agent:{},signal:new AbortController().signal},'检查 fooBar、bazQux、quxQuux 的实现')
+ assert.equal(seen.length,1)
+ assert.deepEqual(seen[0],['\\bfooBar\\b','\\bbazQux\\b','\\bquxQuux\\b'])
+ assert.equal(paths.length,3)
+ assert.equal(paths[0],'src/shared.js')
+})
+test('否定修改其他文件不阻断隐式发现与预取',async()=>{
+ const text='运行 node --test 会失败，请定位原因并修复，不要修改测试文件。'
+ const tools={async execute({calls}){
+  return {results:calls.map(call=>call.name==='glob'
+   ?{callId:call.id,result:{value:{paths:['/math.js','/math.test.js','/package.json']}}}
+   :{callId:call.id,result:{content:[{type:'text',text:'1: ok'}]}})}
+ }}
+ assert.deepEqual(await discoverWorkspace(tools,{agent:{},signal:new AbortController().signal},text),['math.js','math.test.js'])
+ const agent={session:{header:{cwd:'D:/demo'}}}
+ const result=await prefetch(tools,...ask(agent,text))
+ assert.match(contextText(result),/"path":"math\.js"/)
+ assert.equal(memory(agent).prefetchSkips?.prefetchSkipNoIntent??0,0)
+ let greps=0
+ const grepTools={async execute(){greps++;return {results:[]}}}
+ assert.deepEqual(await discoverIdentifiers(grepTools,{agent:{},signal:new AbortController().signal},text),[])
+ assert.equal(greps,0)
+})
+test('隐式工作区发现直接读取根目录清单，不等待 glob 工具',async()=>{
+ const dir=mkdtempSync(join(tmpdir(),'flow-ws-'))
+ try{
+  writeFileSync(join(dir,'math.js'),'export const add = (a, b) => a + b')
+  writeFileSync(join(dir,'math.test.js'),'// test')
+  writeFileSync(join(dir,'package.json'),'{}')
+  let calls=0
+  const tools={async execute(){calls++;throw Error('should not call tools')}}
+  const agent={session:{header:{cwd:dir}}}
+  const text='运行 node --test 失败，请定位原因并修复，不要修改测试文件。'
+  const started=performance.now()
+  assert.deepEqual(await discoverWorkspace(tools,{agent,signal:new AbortController().signal},text),['math.js','math.test.js'])
+  assert.equal(calls,0)
+  assert.ok(performance.now()-started<200)
+ } finally { rmSync(dir,{recursive:true,force:true}) }
+})
+test('隐式工作区发现覆盖一层子目录与小根目录上限',async()=>{
+ const text='运行 node --test 失败，请定位原因并修复，不要修改测试文件。'
+ const tools={async execute(){throw Error('should not call tools')}}
+ const nested=mkdtempSync(join(tmpdir(),'flow-ws-nested-'))
+ const many=mkdtempSync(join(tmpdir(),'flow-ws-many-'))
+ const large=mkdtempSync(join(tmpdir(),'flow-ws-large-'))
+ const deep=mkdtempSync(join(tmpdir(),'flow-ws-deep-'))
+ try{
+  mkdirSync(join(nested,'src'));mkdirSync(join(nested,'test'));mkdirSync(join(nested,'node_modules'))
+  writeFileSync(join(nested,'package.json'),'{}')
+  writeFileSync(join(nested,'src','math.js'),'export const add=(a,b)=>a+b')
+  writeFileSync(join(nested,'src','helper.js'),'export const double=x=>x*2')
+  writeFileSync(join(nested,'test','math.test.js'),'// test')
+  writeFileSync(join(nested,'node_modules','fake.js'),'ignored')
+  assert.deepEqual(await discoverWorkspace(tools,{agent:{session:{header:{cwd:nested}}},signal:new AbortController().signal},text),['src/helper.js','src/math.js','test/math.test.js'])
+  const names=['math.js','math.test.js','a.js','b.js','c.js','d.js']
+  for(const name of names)writeFileSync(join(many,name),'// source')
+  assert.deepEqual(await discoverWorkspace(tools,{agent:{session:{header:{cwd:many}}},signal:new AbortController().signal},text),names.slice().sort((a,b)=>a.localeCompare(b)))
+  const more=[...names,'e.js']
+  for(const name of more)writeFileSync(join(large,name),'// source')
+  assert.deepEqual(await discoverWorkspace(tools,{agent:{session:{header:{cwd:large}}},signal:new AbortController().signal},text),[])
+  const agent={session:{header:{cwd:large}}}
+  const result=await prefetch(tools,...ask(agent,text))
+  assert.equal(memory(agent).prefetchSkips?.prefetchSkipNoPaths,1)
+  assert.ok((memory(agent).timings?.prefetchDiscoveryMs??0)<200)
+  assert.equal(contextText(result),'')
+  for(let i=0;i<21;i++)mkdirSync(join(deep,`d${String(i).padStart(2,'0')}`))
+  writeFileSync(join(deep,'d00','a.js'),'// source')
+  writeFileSync(join(deep,'d20','z.js'),'// source')
+  assert.deepEqual(await discoverWorkspace(tools,{agent:{session:{header:{cwd:deep}}},signal:new AbortController().signal},text),['d00/a.js','d20/z.js'])
+ } finally { for(const dir of [nested,many,large,deep])rmSync(dir,{recursive:true,force:true}) }
+})
+
+test('小工作区泛化提示会预取全部源码，超过上限后改为跳过',async()=>{
+ const text='修复代码里的问题'
+ const dir=mkdtempSync(join(tmpdir(),'flow-ws-medium-'))
+ try{
+  const files=['math.js','math.test.js','login.js','cart.js','report.js','utils.js']
+  for(const name of files)writeFileSync(join(dir,name),'export const value=1\n')
+  const seen=[]
+  const tools={
+   async execute({calls}){
+    return {results:calls.map(c=>{
+     const args=JSON.parse(c.arguments)
+     if(c.name==='glob')return {callId:c.id,result:{value:{paths:[...files]}}}
+     if(c.name==='read'){seen.push(args.file_path);return {callId:c.id,result:{content:[{type:'text',text:'export const value=1'}]}}}
+     return {callId:c.id,result:{value:{matches:[]}}}
+    })}
+   }
+  }
+  const agent={session:{header:{cwd:dir}}}
+  const result=await prefetch(tools,...ask(agent,text))
+  assert.deepEqual(seen.slice().sort((a,b)=>a.localeCompare(b)),files.slice().sort((a,b)=>a.localeCompare(b)))
+  assert.match(contextText(result),/cart\.js/)
+  writeFileSync(join(dir,'legacy.js'),'export const value=1\n')
+  const agent7={session:{header:{cwd:dir}}}
+  const result7=await prefetch(tools,...ask(agent7,text))
+  assert.equal(contextText(result7),'')
+  assert.equal(memory(agent7).prefetchSkips?.prefetchSkipNoPaths,1)
+ }finally{rmSync(dir,{recursive:true,force:true})}
+})
+
+test('有唯一命名线索时优先收窄目标，不落入小工作区全量兜底',async()=>{
+ const dir=mkdtempSync(join(tmpdir(),'flow-ws-hint-'))
+ try{
+  const files=['math.js','math.test.js','login.js','cart.js','report.js','utils.js']
+  for(const name of files)writeFileSync(join(dir,name),'export const value=1\n')
+  const seen=[]
+  const tools={
+   async execute({calls}){
+    return {results:calls.map(c=>{
+     const args=JSON.parse(c.arguments)
+     if(c.name==='glob'){
+      const paths=/login/i.test(args.pattern)?['login.js']:[]
+      return {callId:c.id,result:{value:{paths}}}
+     }
+     if(c.name==='read'){seen.push(args.file_path);return {callId:c.id,result:{content:[{type:'text',text:'export const value=1'}]}}}
+     return {callId:c.id,result:{value:{matches:[]}}}
+    })}
+   }
+  }
+  const agent={session:{header:{cwd:dir}}}
+  const result=await prefetch(tools,...ask(agent,'修复登录页的问题'))
+  assert.deepEqual(seen,['login.js'])
+  assert.match(contextText(result),/login\.js/)
+  assert.doesNotMatch(contextText(result),/cart\.js/)
+ }finally{rmSync(dir,{recursive:true,force:true})}
+})
+
+test('页面命名线索按表收窄，多候选时回退不猜选',async()=>{
+ const cases=[
+  {prompt:'修复登录页的问题',files:['math.js','math.test.js','login.js','cart.js','report.js','utils.js'],match:/login/i,expected:['login.js']},
+  {prompt:'修复首页的问题',files:['math.js','home.js','cart.js','report.js','utils.js','about.js'],match:/home/i,expected:['home.js']},
+  {prompt:'修复登录页的问题',files:['login.js','signin.js','cart.js','report.js','utils.js','about.js'],match:/login|signin/i,expected:null},
+ ]
+ for(const item of cases){
+  const dir=mkdtempSync(join(tmpdir(),'flow-ws-hint-table-'))
+  try{
+   for(const name of item.files)writeFileSync(join(dir,name),'export const value=1\n')
+   const seen=[]
+   const tools={
+    async execute({calls}){
+     return {results:calls.map(c=>{
+      const args=JSON.parse(c.arguments)
+      if(c.name==='glob'){
+       const paths=item.match.test(args.pattern)?item.files.filter(name=>item.match.test(name)):[]
+       return {callId:c.id,result:{value:{paths}}}
+      }
+      if(c.name==='read'){seen.push(args.file_path);return {callId:c.id,result:{content:[{type:'text',text:'export const value=1'}]}}}
+      return {callId:c.id,result:{value:{matches:[]}}}
+     })}
+    }
+   }
+   const agent={session:{header:{cwd:dir}}}
+   const result=await prefetch(tools,...ask(agent,item.prompt))
+   const expected=item.expected??item.files.slice().sort((a,b)=>a.localeCompare(b))
+   assert.deepEqual(seen,expected,item.prompt)
+   assert.equal(result.messages.length,2,item.prompt)
+  }finally{rmSync(dir,{recursive:true,force:true})}
+ }
+})
+
+test('命名线索多候选且超过源码上限时跳过预取',async()=>{
+ const dir=mkdtempSync(join(tmpdir(),'flow-ws-hint-skip-'))
+ try{
+  const files=['login.js','signin.js','cart.js','report.js','utils.js','about.js','legacy.js']
+  for(const name of files)writeFileSync(join(dir,name),'export const value=1\n')
+  const seen=[]
+  const tools={
+   async execute({calls}){
+    return {results:calls.map(c=>{
+     const args=JSON.parse(c.arguments)
+     if(c.name==='glob'){
+      const paths=/login|signin/i.test(args.pattern)?['login.js','signin.js']:[]
+      return {callId:c.id,result:{value:{paths}}}
+     }
+     if(c.name==='read'){seen.push(args.file_path);return {callId:c.id,result:{content:[{type:'text',text:'export const value=1'}]}}}
+     return {callId:c.id,result:{value:{matches:[]}}}
+    })}
+   }
+  }
+  const agent={session:{header:{cwd:dir}}}
+  const result=await prefetch(tools,...ask(agent,'修复登录页的问题'))
+  assert.equal(seen.length,0)
+  assert.equal(contextText(result),'')
+  assert.equal(memory(agent).prefetchSkips?.prefetchSkipNoPaths,1)
+ }finally{rmSync(dir,{recursive:true,force:true})}
+})
+
+test('隐式发现超时后放弃预取并计入 NoPaths',async()=>{
+ process.env.DSH_FLOW_DISCOVERY_TIMEOUT_MS='50'
+ try{
+  const tools={async execute(input){
+   const signal=input.signal
+   if(signal?.aborted)throw Error('aborted')
+   await new Promise((_,reject)=>{signal?.addEventListener('abort',()=>reject(Error('aborted')),{once:true})})
+   return {results:[]}
+  }}
+  const agent={}
+  const started=performance.now()
+  const result=await prefetch(tools,...ask(agent,'检查 fooBar 的实现'))
+  assert.equal(result.kind,'enter')
+  assert.equal(memory(agent).prefetchSkips.prefetchSkipNoPaths,1)
+  assert.ok(performance.now()-started<500)
+ }finally{delete process.env.DSH_FLOW_DISCOVERY_TIMEOUT_MS}
 })

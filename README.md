@@ -20,6 +20,18 @@ The local data directory is ~/.dsh/plugin-data/dsh-flow. Timings can overlap. Sa
 
 The optional `setup.js` helper targets the default DSH Desktop profile (`~/.dsh/profiles/desktop`). Set `DSH_PROFILE_DIR` to the profile directory when using a different profile or installation location. It copies every runtime module, evaluation fixture, and verification document, then verifies that the copied entry point can be imported. Older host-patching artifacts are removed during setup; disabling the bundle only removes the plugin from the profile. The plugin runtime itself does not depend on a particular user name, home directory, or model account.
 
+## Install
+
+From a source checkout, or from an unpacked GitHub Release tarball (`tar -xzf dsh-flow-3.4.6.tgz`), run `node setup.js` (or `node package/setup.js` in the unpacked release directory). It installs the plugin into the default profile, updates the profile manifest, verifies module resolution, and prints `dsh-flow enabled`.
+
+For a non-default profile, set `DSH_PROFILE_DIR` first, for example `DSH_PROFILE_DIR=~/.dsh/profiles/custom node setup.js` in a POSIX shell or `$env:DSH_PROFILE_DIR = "$env:USERPROFILE\.dsh\profiles\custom"` before `node setup.js` in PowerShell. Run `node setup.js disable` to remove the bundle from the profile. Restart DSH Desktop after installing or upgrading.
+
+## 3.4.6 behavior
+
+- **Prefetch discovery.** Workspace discovery now covers the root and one level of subdirectories, skips dot directories and build/dependency folders (`node_modules`, `vendor`, `dist`, `build`, `coverage`, `out`, `target`, `__pycache__`), runs directory batches with concurrency 20, and caps local source candidates at `min(6, maxPrefetchFiles)`. Workspaces with at most six source files prefetch all of them for generic code/debug requests; larger workspaces stay conservative and record `prefetchSkipNoPaths`. Page naming hints such as `登录页` or `首页` narrow discovery to matching files, and intent matching also recognizes the single character `页`.
+- **Dependency expansion and manifests.** Build manifests are loaded only for path-containing intents, and route manifests are reused within the same prefetch pass so dependency expansion does not scan them twice. Dependency restrictions are evaluated after stripping negated edits, so `不要修改测试文件` no longer disables dependency expansion. Manifest candidate lookup batches root and parent-directory `readdir` calls before `stat` instead of probing every conventional candidate path individually, while preserving case-insensitive matching, file/empty filtering, ordering, and per-file fallback.
+- **Observability and compatibility.** Prefetch checkpoints add `prefetchExpandMs` and skip counters; public tools, existing checkpoint fields, and read/prefetch protocols remain compatible with 3.4.5. `bench.cjs` adds fixed `implicit-prefetch` and `manifest-candidates` scenarios, and regression tests cover nested and cross-batch discovery, the 6/7 file threshold, named-hint narrowing, custom build-manifest paths, and dependency restrictions.
+
 ## 3.4.5 behavior
 
 - **Acceptance and checkpoint consistency.** Structured plan items normalize file and report paths when created and when checkpoints are restored; targeted test completion matches trimmed commands and canonical paths, including Go package commands and CamelCase/PHP test filenames. Suite-level test items verify linked files through checked/outstanding state without requiring per-file evidence, while non-test items can use files already tracked as pending. Pending counters stay aligned when the outstanding list is truncated, and edit/rerun flows recompute pending transitions from the bounded list instead of an unbounded added count.

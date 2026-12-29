@@ -11,7 +11,7 @@ import { lastDisplayedLine, collectCompletePageAnchors } from './pages.js'
 import { dispatch } from './dispatch.js'
 import { compact } from './compact.js'
 
-const retryableCodes = new Set(['EAGAIN', 'EBUSY', 'ETIMEDOUT'])
+const retryableCodes = new Set(['EAGAIN', 'EBUSY'])
 const useOffset = /Use offset=(\d+) to continue\.\)\s*$/i
 const numberedPrefix = /(?:^|\n)\s*(\d+):/g
 const clippedHint = /(?:showing lines|use offset|more lines|truncated)/i
@@ -63,7 +63,7 @@ export async function batch(tools, options, exec, budget = textBudget(exec.agent
       const r = item.result
       const code = r.error?.info?.code
       if (!round && r.isError && retryableCodes.has(code)) {
-        backoff = Math.max(backoff, code === 'ETIMEDOUT' ? 300 : code === 'EBUSY' ? 120 : 50)
+        backoff = Math.max(backoff, code === 'EBUSY' ? 120 : 50)
         retry.push(index)
         continue
       }
@@ -141,7 +141,7 @@ export async function batch(tools, options, exec, budget = textBudget(exec.agent
   let predictionRereads = 0
   const packed = prepared.map(row => {
     if (!row.ok || !row.text || row.redacted || !exec.agent || state.epoch !== epoch) return row
-    if (!exec.matchOnly && filePattern.test(row.path) && !isBlockedPath(row.path) && observe(exec.agent, row.path, row.text, !auto)) predictionRereads++
+    if (!exec.matchOnly && filePattern.test(row.path) && !isBlockedPath(row.path) && observe(exec.agent, row.path, row.text, !auto, offset ?? row.fromLine)) predictionRereads++
     if (offset !== undefined || exec.deferEncoding) return row
     if (row.clipped && (row.omittedPrefix || row.resumeLine || row.partialLine || !/^1: /u.test(row.text))) return row
     const delta = encode(exec.agent, row.path, row.text, { local, partial: row.clipped, force: !auto && options.limit !== undefined })

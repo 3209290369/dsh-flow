@@ -1,12 +1,12 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdtempSync, rmSync, writeFileSync, readFileSync, mkdirSync, existsSync, utimesSync } from 'node:fs'
-import { batch, prefetch, requestedFiles } from './workflow.js'
+import { batch, prefetch, requestedFiles, rememberReads } from './workflow.js'
 import { tmpdir, homedir } from 'node:os'
 import { join, delimiter } from 'node:path'
 import { parseCoverage } from './coverage.js'
 import { scanDependencies } from './dependencies.js'
-import { observeCoverage, memory, sections } from './engine.js'
+import { observeCoverage, observe, memory, sections } from './engine.js'
 import { configureRuntimeTrace, withRuntimeTraceEnvironment, loadRuntimeTrace, enterRuntimeTraceEnvironment } from './runtime-trace.js'
 import { traceRootDir, selectTraceRoot } from './runtime-trace-core.mjs'
 import { loadBuildManifests, matchBuildRoutes, clearBuildManifestCache } from './build-manifests.js'
@@ -24,6 +24,46 @@ test('统计本轮用量、预取及后续重读，不重复累计',async t=>{
  for(let i=0;i<2;i++)await h['agent/turn-stopping']({agent,turn:1})
  const m=await stats();assert.deepEqual([m.modelSteps,m.modelTokens,m.prefetchFiles,m.prefetchRereads,m.prefetchUnobserved],[2,46,2,1,1])
  assert.equal(m.prefetchRereadRate,.5);assert.equal(m.prefetchUnobservedRate,.5)
+})
+test('预取采纳区分完整重读与截断续读，并按工作区相对路径归并',async t=>{
+ const {agent,h,step,stats,tool}=fixture(t)
+ agent.session.header.cwd='D:/work/demo'
+ await step(1,'处理文件')
+ const state=memory(agent)
+ state.offered=new Set(['a.js','b.js'])
+ state.offeredInfo=new Map([['b.js',{nextLine:86}]])
+ state.rereads=new Set();state.supplements=new Set()
+ const read=(file,offset)=>rememberReads({agent,name:'read',arguments:{file_path:file,...(offset?{offset}:{})}},{content:[{type:'text',text:'1: ok'}]})
+ read('D:\\work\\demo\\a.js')
+ read('D:\\work\\demo\\b.js',86)
+ assert.deepEqual([...state.rereads],[ 'a.js' ])
+ assert.deepEqual([...state.supplements],[ 'b.js' ])
+ await tool('read',{file_path:'other.js'})
+ await h['agent/turn-stopping']({agent,turn:1})
+ const m=await stats()
+ assert.deepEqual([m.prefetchFiles,m.prefetchRereads,m.prefetchSupplements,m.prefetchUnobserved],[2,1,1,0])
+})
+test('预取范围内的偏移读取仍计为完整重读',()=>{
+ const agent={session:{header:{cwd:'D:/work/demo'}}}
+ const state=memory(agent)
+ state.offered=new Set(['a.js']);state.offeredInfo=new Map([['a.js',{nextLine:86}]]);state.rereads=new Set();state.supplements=new Set()
+ observe(agent,'a.js','',true,86)
+ assert.deepEqual([...state.supplements],['a.js']);assert.equal(state.rereads.size,0)
+ observe(agent,'a.js','',true,85)
+ assert.deepEqual([...state.rereads],['a.js']);assert.equal(state.supplements.size,0)
+})
+test('预取后编辑目标文件计为已观察，与重读/续读并集去重',async t=>{
+ const {agent,h,step,stats,tool}=fixture(t)
+ await step(1,'处理文件')
+ const state=memory(agent)
+ state.offered=new Set(['a.js','b.js','c.js'])
+ state.rereads=new Set(['b.js']);state.supplements=new Set();state.touched=new Set()
+ await tool('edit',{file_path:'a.js'})
+ await tool('edit',{file_path:'b.js'})
+ await h['agent/turn-stopping']({agent,turn:1})
+ const m=await stats()
+ assert.deepEqual([m.prefetchFiles,m.prefetchRereads,m.prefetchSupplements,m.prefetchTouched,m.prefetchUnobserved],[3,1,0,2,1])
+ assert.equal(m.prefetchUnobservedRate,1/3)
 })
 test('共享快项不等慢项，单文件异常隔离',{timeout:2000},async()=>{
  const gate=Promise.withResolvers(),exec={agent:{},toolStep:{}},tools=mockRead(async({file_path:p})=>{if(p==='slow')await gate.promise;if(p==='bad')throw Error();return p})
@@ -186,6 +226,16 @@ test('普通读取也自动展开隐式静态依赖，显式禁止时不展开',
  {
   const seen=[],tools=mockRead(({file_path:p})=>{seen.push(p);return p==='src/a.js'?"import './b.js'":'export const b=1'})
   await prefetch(tools,...ask({},'只读取 src/a.js'))
+  assert.deepEqual(seen,['src/a.js'])
+ }
+ {
+  const seen=[],tools=mockRead(({file_path:p})=>{seen.push(p);return p==='src/a.js'?"import './b.js'":'export const b=1'})
+  await prefetch(tools,...ask({},'读取 src/a.js，不要修改测试文件。'))
+  assert.deepEqual(seen,['src/a.js','src/b.js'])
+ }
+ {
+  const seen=[],tools=mockRead(({file_path:p})=>{seen.push(p);return p==='src/a.js'?"import './b.js'":'export const b=1'})
+  await prefetch(tools,...ask({},'读取 src/a.js，排除依赖。'))
   assert.deepEqual(seen,['src/a.js'])
  }
 })
@@ -625,6 +675,25 @@ test('构建清单支持 Rollup 嵌套 modules 数组格式',async()=>{
   const manifests=await loadBuildManifests(project)
   assert.deepEqual(manifests.edges.get('src/entry.js'),['src/child.js'])
  }finally{rmSync(project,{recursive:true,force:true})}
+})
+
+test('构建清单支持自定义路径，并按原有规则过滤空文件和越界路径',async()=>{
+ clearBuildManifestCache()
+ const project=mkdtempSync(join(tmpdir(),'flow-build-custom-'))
+ const oldEnv=process.env.DSH_FLOW_BUILD_MANIFESTS
+ try{
+  mkdirSync(join(project,'custom'),{recursive:true})
+  writeFileSync(join(project,'custom','graph.json'),'{}')
+  writeFileSync(join(project,'custom','empty.json'),'')
+  writeFileSync(join(project,'custom','bundle.json'),'{"src":{"file":"assets/a.js"}}')
+  process.env.DSH_FLOW_BUILD_MANIFESTS='custom/graph.json; custom/empty.json, custom/bundle.json;../outside.json'
+  const manifests=await loadBuildManifests(project)
+  assert.deepEqual(manifests.files,['custom/bundle.json','custom/graph.json'])
+ }finally{
+  if(oldEnv===undefined)delete process.env.DSH_FLOW_BUILD_MANIFESTS
+  else process.env.DSH_FLOW_BUILD_MANIFESTS=oldEnv
+  rmSync(project,{recursive:true,force:true})
+ }
 })
 
 test('类型别名读取异常后可重试且编辑期间不缓存旧结果',async()=>{

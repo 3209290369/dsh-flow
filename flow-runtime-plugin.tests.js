@@ -173,6 +173,22 @@ test('默认渐进读取无需宿主补丁即可单次流式收齐并直接发�
  }
 })
 
+test('flow_read 不等待检查点写盘再返回正文',async()=>{
+ const registered={}
+ const agent={session:{header:{id:'slow-journal'}}}
+ const tools={register:tool=>{registered[tool.name]=tool},async execute({calls}){return {results:calls.map(call=>{const path=JSON.parse(call.arguments).file_path;return {callId:call.id,result:{content:[{type:'text',text:`${path}\nline\n(End of file - total 2 lines)`}]}}})}}}
+ let batchCalled=false
+ const journal={dir:'unused',binding:()=>null,batch(){batchCalled=true;return new Promise(()=>{})}}
+ registerWorkflow({tools},journal)
+ let timer
+ const timeout=new Promise((_,reject)=>{timer=setTimeout(()=>reject(Error('flow_read 等待了检查点写盘')),500)})
+ try{
+  const result=await Promise.race([registered.flow_read.execute({paths:['a.js','b.js'],offset:1},{agent,signal:new AbortController().signal}),timeout])
+  assert.equal(batchCalled,true)
+  assert.equal(JSON.parse(result).results.length,2)
+ }finally{clearTimeout(timer)}
+})
+
 test('停用插件时显式释放模型与工具并发、路由及后续步骤回调',async()=>{
  const oldLimit=process.env.DSH_FLOW_MAX_MODEL_CONCURRENCY
  process.env.DSH_FLOW_MAX_MODEL_CONCURRENCY='2'
@@ -1022,6 +1038,36 @@ test('原生读取跨分页时对私钥后续内容继续脱敏',()=>{
  const second=call(3,'3: MIIEowIBAAKCAQEAsecretbase64\n4: -----END RSA PRIVATE KEY-----')
  assert.doesNotMatch(second.content[0].text,/secretbase64/)
  assert.match(second.content[0].text,/私钥内容已脱敏/)
+})
+
+test('运行时续读扫描缓存按事件变化失效且跳过普通结果解析',async()=>{
+ resetHostRuntimeForTests()
+ const events=[
+  {type:'turn/start',data:{turn:1}},
+  {type:'step/start',data:{turn:1,step:1}},
+  {type:'tool/result',data:{message:{role:'tool',source:{kind:'tool',callId:'a'},content:[{type:'text',text:'ok'}]}}},
+  {type:'tool/result',data:{message:{role:'tool',source:{kind:'tool',callId:'b'},content:[{type:'text',text:'prefix\n{"status":"ready","continuation":{"tool":"flow_read_next","arguments":{"cursor":"c1"},"remaining":1}}\nsuffix'}]}}},
+  {type:'step/end',data:{turn:1,step:1}},
+ ]
+ const agent={session:{snapshotEvents:()=>events}}
+ const cursors=[]
+ const tools={execute:async input=>{
+  const cursor=JSON.parse(input.calls[0].arguments).cursor
+  cursors.push(cursor)
+  return {results:[{callId:input.calls[0].id,result:{isError:false,content:[{type:'text',text:JSON.stringify({status:'ready',results:[{path:cursor+'.js',content:'x'}],remaining:0})}]}}]}
+ }}
+ const decision={kind:'enter',messages:[]}
+ const first=await runtimeContinuationContexts(tools,agent,decision,undefined)
+ assert.equal(first.length,1)
+ assert.deepEqual(cursors,['c1'])
+ // 同一份快照不重复解析、不重复取续读；游标已标记见过后仍返回空
+ assert.deepEqual(await runtimeContinuationContexts(tools,agent,decision,undefined),[])
+ assert.deepEqual(cursors,['c1'])
+ // 同一数组追加新事件后缓存失效，能发现新的续读游标
+ events.push({type:'tool/result',data:{message:{role:'tool',source:{kind:'tool',callId:'c'},content:[{type:'text',text:JSON.stringify({status:'ready',continuation:{tool:'flow_read_next',arguments:{cursor:'c2'},remaining:1}})}]}}})
+ const second=await runtimeContinuationContexts(tools,agent,decision,undefined)
+ assert.equal(second.length,1)
+ assert.deepEqual(cursors,['c1','c2'])
 })
 
 test('JUnit 无属性套件中自闭合与成对 testcase 混合计数正确',()=>{

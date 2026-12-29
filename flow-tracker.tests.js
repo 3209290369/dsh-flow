@@ -665,6 +665,18 @@ test('进程异常退出留下的空锁可以自动恢复',async t=>{
   assert.equal((await stats()).pending,1)
 })
 
+test('flow_read 计数延迟落盘并在 flush 时写入', async t => {
+  const dir = await mkdtemp(join(tmpdir(),'flow-read-debounce-'))
+  t.after(() => rmSync(dir,{recursive:true,force:true}))
+  const j = tracker(dir)
+  const agent = {session:{header:{id:'flow-read-debounce'}}}
+  await j.batch(agent,{results:[{path:'a.js',ok:true}],elapsedMs:1})
+  await j.record({agent,name:'flow_read',arguments:{paths:['a.js']}},{isError:false,content:[{type:'text',text:JSON.stringify({results:[{path:'a.js',ok:true,text:'x'}]})}]},true)
+  assert.equal(readdirSync(dir).filter(f=>f.endsWith('.auto.json')).length,0)
+  await j.flush(agent)
+  assert.equal(readdirSync(dir).filter(f=>f.endsWith('.auto.json')).length,1)
+})
+
 test('锁等待预算覆盖陈旧锁阈值，存活持有者的锁不会被抢占',async t=>{
   const dir=mkdtempSync(join(tmpdir(),'flow-lock-'))
   t.after(()=>rmSync(dir,{recursive:true,force:true}))
@@ -946,4 +958,34 @@ test('文件名提及匹配缓存复用正则且不串边界状态',()=>{
  assert.equal(mentions('修复 a.js 的问题','a.js'),true)
  assert.equal(mentions('查看 xa.js','a.js'),false)
  assert.equal(mentions('查看 a.jsx','a.js'),false)
+})
+
+test('无用户消息的步骤仍清零读取分组且不改变工具统计',async t=>{
+ const {step,tool,stats,boot}=fixture(t)
+ await step(1,'处理文件')
+ await tool('read',{file_path:'a.txt'})
+ await step(2)
+ await tool('read',{file_path:'b.txt'})
+ assert.equal((await stats()).readGroups,0)
+ assert.equal((await stats()).groupedReads,0)
+ assert.equal((await boot().stats()).readGroups,0)
+})
+
+test('pre-step 分段计时与预取跳过原因写入指标并在汇总后清零',async t=>{
+ const {agent,h,step,tool,stats}=fixture(t)
+ await step(1,'你好')
+ await h['agent/turn-stopping']({agent,turn:1})
+ // 无工具活动的纯问答不落盘，计时与跳过计数保留到下一次可保存的汇总
+ assert.equal((await stats()).prefetchSkipNoIntent,0)
+ await step(2,'还是你好',2)
+ await tool('read',{file_path:'a.txt'})
+ await h['agent/turn-stopping']({agent,turn:2})
+ const m=await stats()
+ assert.equal(m.prefetchSkipNoIntent,2)
+ assert.ok(m.preStepSamples>=2)
+ assert.ok(m.preStepMs>=1)
+ assert.ok(m.preStepStepMs>=1)
+ // 同一轮重复触发不重复累计
+ await h['agent/turn-stopping']({agent,turn:2})
+ assert.equal((await stats()).prefetchSkipNoIntent,2)
 })
